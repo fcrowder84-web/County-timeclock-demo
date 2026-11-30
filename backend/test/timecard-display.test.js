@@ -12,14 +12,14 @@ const actions = fs.readFileSync(path.join(frontend, 'timecard-actions.js'), 'utf
 const html = fs.readFileSync(path.join(frontend, 'timecard.html'), 'utf8');
 const helpers = vm.runInNewContext(
   base.slice(base.indexOf('function allocateDailyWork('), base.indexOf('function punchCells(')) +
-  base.slice(base.indexOf('function totalRow(')) +
-  ';({allocateDailyWork,capAdjustedDaily,capAdjustedDisplay,incompleteHoursDisplay,totalRow})',
+  base.slice(base.indexOf('function leaveMatchesColumn(')) +
+  ';({allocateDailyWork,capAdjustedDaily,capAdjustedDisplay,incompleteHoursDisplay,totalRow,leaveCell,adjustedLeaveMarkup})',
   {
     num: value => Number(value || 0),
     dateOnly: value => String(value).slice(0, 10),
     fmt: value => Number(value || 0) ? Number(value).toFixed(2) : '',
     esc: value => String(value),
-    otherTotal: map => Object.entries(map || {}).filter(([type]) => !['holiday', 'vacation', 'sick', 'floating_holiday'].includes(type)).reduce((sum, [, hours]) => sum + Number(hours), 0),
+    currentData: { leave_entries: [] }, has: () => false, selectedIsSelf: () => true, selfApprovalRoleAllowed: () => false,
   },
 );
 
@@ -88,7 +88,7 @@ function renderedRows(summary, workEntries, leaveEntries = []) {
     approvedLeaveHours: (date, type) => leaveEntries.filter(entry => entry.leave_date_iso === date && entry.status === 'approved' &&
       (type === 'other' ? !['holiday', 'vacation', 'sick', 'floating_holiday'].includes(entry.leave_type) : entry.leave_type === type))
       .reduce((sum, entry) => sum + Number(entry.hours), 0),
-    punchCells: () => '<td></td>'.repeat(4), leaveCell: () => '<td></td>',
+    punchCells: () => '<td></td>'.repeat(4), selfApprovalRoleAllowed: () => false,
     lunchStatusHtml: () => '', dayName: () => 'Mon', localDateLabel: value => value,
     has: () => false, selectedIsSelf: () => true, canAddEntries: () => false,
     punchSvg: '', leaveSvg: '', totalRow: helpers.totalRow,
@@ -96,7 +96,8 @@ function renderedRows(summary, workEntries, leaveEntries = []) {
     renderSignatures: () => {}, renderDenied: () => {}, renderPending: () => {},
     bindRowActions: () => {}, syncNavButtons: () => {},
   };
-  const source = actions.slice(actions.indexOf('function renderTimecard(){'), actions.indexOf('function statusLabel('));
+  const leaveSource = base.slice(base.indexOf('function leaveMatchesColumn('), base.indexOf('function totalRow('));
+  const source = leaveSource + actions.slice(actions.indexOf('function renderTimecard(){'), actions.indexOf('function statusLabel('));
   vm.runInNewContext(`${source};renderTimecard()`, context);
   return [...elements.timeRows.innerHTML.matchAll(/<tr\b[^>]*>(.*?)<\/tr>/gs)].map(([, row]) => row);
 }
@@ -145,6 +146,16 @@ assert(splitCell.includes('6.75 Total'), 'yellow cell retains combined paid tota
 assert(splitCell.includes('4.00 Worked / 2.75 Vacation'), 'worked and charged vacation hours are distinct');
 assert(!splitCell.includes('6.75 Vacation'), 'paid total must not masquerade as leave');
 assert(renderedRows(splitSummary, splitWork, splitLeave)[2].includes(splitCell));
+const chargedRows = renderedRows(splitSummary, splitWork, splitLeave);
+assert(chargedRows[2].includes('class="charged-leave" title="Leave charged after weekly cap">2.75</strong>'));
+assert(chargedRows[2].includes('title="Original approved leave">3.00</span>'));
+assert(chargedRows[7].includes('title="Leave charged after weekly cap">2.75</strong>'));
+assert(chargedRows[16].includes('title="Leave charged after weekly cap">2.75</strong>'));
+assert(helpers.adjustedLeaveMarkup(3,0).includes('>0.00</strong>'), 'fully reduced leave explicitly displays zero');
+assert.strictEqual(helpers.adjustedLeaveMarkup(3,3), '3.00');
+const pendingSplit = [...splitLeave,{leave_date_iso:dates[2],leave_type:'vacation',hours:1,status:'pending'}];
+assert(renderedRows(splitSummary,splitWork,pendingSplit)[2].includes('1.00 P'), 'pending leave remains separately marked');
+
 assert(helpers.capAdjustedDisplay({
   hours: 3, paidWorkedHours: 0,
   leaveTypes: [{ label: 'Vacation', hours: 1 }, { label: 'Sick', hours: 2 }],
@@ -209,6 +220,15 @@ assert.strictEqual(printCells(printRows[9])[4], '2.00'); // uncapped week retain
 assert.strictEqual(printCells(printRows[8]).at(-1), '40.00');
 assert.strictEqual(printCells(printRows[16]).at(-1), '50.00');
 assert.strictEqual(printCells(printRows[17]).at(-1), '90.00');
+const chargedPrint = printHelpers.renderEmployeeTable(1,
+  splitWork.map(entry => ({work_date_iso:entry.entry_date_iso})),
+  splitLeave.map(entry => ({...entry,quarter_hours:entry.hours*4})),splitSummary,dates[0]);
+const chargedPrintRows = [...chargedPrint.matchAll(/<tr\b[^>]*>(.*?)<\/tr>/gs)].map(([,row])=>row);
+assert(chargedPrintRows[3].includes('<strong>2.75</strong><br><s'));
+assert.strictEqual(printCells(chargedPrintRows[3]).at(-1),'6.75');
+assert.strictEqual(printCells(chargedPrintRows[8]).at(-1),'35.00');
+assert.strictEqual(printCells(printRows[1]).at(-1),'40.00','printed capped daily work uses actual paid allocation');
+
 const incompletePrint = printHelpers.renderEmployeeTable(1, [
   { work_date_iso: dates[0], clock_in_raw: incompleteEntry.clock_in, clock_in: '8:00 AM', clock_out_raw: null, hours_worked: null },
   { work_date_iso: dates[0], clock_in_raw: completeEntry.clock_in, clock_in: '12:00 PM', clock_out: '3:00 PM', clock_out_raw: completeEntry.clock_out, hours_worked: 3 },

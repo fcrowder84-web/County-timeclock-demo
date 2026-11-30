@@ -297,6 +297,13 @@
                     : item.leave_type === type)
                 .reduce((sum,item) => sum + num(item.quarter_hours) / 4, 0);
         }
+        function leaveDisplay(original, charged, showZero = false) {
+            if (Math.round(original * 100) === Math.round(charged * 100)) return charged || showZero ? fmt(charged) : "";
+            return `<strong>${fmt(charged)}</strong><br><s title="Original approved leave" style="color:#555;font-size:.85em">${fmt(original)}</s>`;
+        }
+        function leaveColumn(map, type) {
+            return type === "other" ? otherTotal(map) : num(map?.[type]);
+        }
         function punchList(entries) {
             const punches = [];
             entries.forEach(entry => {
@@ -306,17 +313,19 @@
             return punches;
         }
         function totalRow(label, summary, className) {
-            const leave = summary?.adjusted_leave_hours_by_type || summary?.leave_hours_by_type || {};
+            const original = summary?.leave_hours_by_type || {};
+            const leave = summary?.adjusted_leave_hours_by_type || original;
+            const display = type => leaveDisplay(leaveColumn(original, type), leaveColumn(leave, type), true);
             return `<tr class="${className}">
                 <td colspan="2"><strong>${esc(label)}</strong></td>
                 <td>${fmt(num(summary?.regular_worked_hours) + num(summary?.forced_lunch_hours))}</td>
                 <td>${num(summary?.forced_lunch_hours) ? "-" + fmt(summary.forced_lunch_hours) : ""}</td>
                 <td>${fmt(summary?.overtime_hours)}</td>
-                <td>${fmt(leave.holiday)}</td>
-                <td>${fmt(leave.vacation)}</td>
-                <td>${fmt(leave.sick)}</td>
-                <td>${fmt(leave.floating_holiday)}</td>
-                <td>${fmt(otherTotal(leave))}</td>
+                <td>${display("holiday")}</td>
+                <td>${display("vacation")}</td>
+                <td>${display("sick")}</td>
+                <td>${display("floating_holiday")}</td>
+                <td>${display("other")}</td>
                 <td><strong>${fmt(summary?.total_paid_hours)}</strong></td>
             </tr>`;
         }
@@ -327,6 +336,7 @@
                 (entryMap[day] ||= []).push(entry);
             });
             const daySummary = Object.fromEntries((summary?.days || []).map(day => [day.work_date, day]));
+            const adjustedDays = Object.fromEntries((summary?.cap_adjusted_days || []).map(day => [dateOnly(day.work_date), day]));
             const rows = [];
             let weekWorked = 0;
             for (let offset = 0; offset < 14; offset++) {
@@ -343,26 +353,24 @@
                 const regular = capped ? worked : Math.min(worked, remaining);
                 const ot = capped ? 0 : Math.max(0, worked - regular);
                 weekWorked += worked;
-                // Daily rows preserve the approved leave entries exactly as recorded.
-                // Any weekly-cap reduction is shown only in the authoritative week/period totals
-                // so we do not invent fractional leave allocations on individual dates.
-                const holiday = leaveHours(leaves, day, "holiday");
-                const vacation = leaveHours(leaves, day, "vacation");
-                const sick = leaveHours(leaves, day, "sick");
-                const floating = leaveHours(leaves, day, "floating_holiday");
-                const other = leaveHours(leaves, day, "other");
-                const paid = worked + holiday + vacation + sick + floating + other;
+                const adjusted = capped ? adjustedDays[day] : null;
+                const display = type => {
+                    const original = leaveHours(leaves, day, type);
+                    return leaveDisplay(original, adjusted ? leaveColumn(adjusted.paid_leave_hours_by_type, type) : original);
+                };
+                const paid = adjusted ? num(adjusted.total_paid_hours) : worked + ["holiday","vacation","sick","floating_holiday","other"].reduce((sum,type) => sum + leaveHours(leaves, day, type), 0);
+                const paidRegular = adjusted ? num(adjusted.paid_worked_hours) : regular;
                 rows.push(`<tr class="${offset % 2 ? "day-b" : "day-a"}">
                     <td>${date.toLocaleDateString([], {weekday:"short",month:"numeric",day:"numeric"})}</td>
                     <td>${punches.map(esc).join(" · ")}${incomplete ? " · Correction Required" : ""}</td>
-                    <td>${incomplete ? (regular + forced ? `${fmt(regular + forced)} · INCOMPLETE` : "INCOMPLETE") : fmt(regular + forced)}</td>
+                    <td>${incomplete ? (paidRegular + forced ? `${fmt(paidRegular + forced)} · INCOMPLETE` : "INCOMPLETE") : fmt(paidRegular + forced)}</td>
                     <td>${forced ? "-" + fmt(forced) : ""}</td>
                     <td>${fmt(ot)}</td>
-                    <td>${holiday ? fmt(holiday) : ""}</td>
-                    <td>${vacation ? fmt(vacation) : ""}</td>
-                    <td>${sick ? fmt(sick) : ""}</td>
-                    <td>${floating ? fmt(floating) : ""}</td>
-                    <td>${other ? fmt(other) : ""}</td>
+                    <td>${display("holiday")}</td>
+                    <td>${display("vacation")}</td>
+                    <td>${display("sick")}</td>
+                    <td>${display("floating_holiday")}</td>
+                    <td>${display("other")}</td>
                     <td>${incomplete ? (paid ? `${fmt(paid)} · INCOMPLETE` : "INCOMPLETE") : fmt(paid)}</td>
                 </tr>`);
                 if (offset === 6) {
@@ -377,7 +385,7 @@
                 const approved = num(week.total_leave_hours);
                 const charged = num(week.adjusted_total_leave_hours);
                 const reduced = num(week.leave_hours_reduced_by_cap);
-                return `<div><strong>Week ${index + 1} cap reconciliation:</strong> Weekly cap ${fmt(week.weekly_hours_cap)} · Approved leave ${fmt(approved)} · Leave reduced by cap ${fmt(reduced)} · Leave charged/payable ${fmt(charged)} · Approved extra worked hours ${fmt(week.cap_extra_hours)} · Payroll total ${fmt(week.total_paid_hours)}. Daily rows above show approved leave as recorded.</div>`;
+                return `<div><strong>Week ${index + 1} cap reconciliation:</strong> Weekly cap ${fmt(week.weekly_hours_cap)} · Approved leave ${fmt(approved)} · Leave reduced by cap ${fmt(reduced)} · Leave charged/payable ${fmt(charged)} · Approved extra worked hours ${fmt(week.cap_extra_hours)} · Payroll total ${fmt(week.total_paid_hours)}. Daily rows show charged leave and payable worked hours; crossed-out leave amounts show original approvals.</div>`;
             }).filter(Boolean).join("");
             return `<table>
                 <thead><tr>

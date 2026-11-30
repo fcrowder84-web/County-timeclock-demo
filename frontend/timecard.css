@@ -50,3 +50,7 @@
 @media print {
   #timeRows tr.week-divider td { background: #d62828 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
+
+#timeRows .charged-leave { display: block; }
+#timeRows .original-leave { display: block; color: #64717d; text-decoration: line-through; font-size: .85em; font-weight: normal; }
+#timeRows .original-leave button { text-decoration: line-through !important; }

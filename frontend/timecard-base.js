@@ -115,6 +115,7 @@ function capAdjustedDaily(summary){
   return Object.fromEntries((summary?.cap_adjusted_days||[]).filter((_,index)=>caps[Math.floor(index/7)]!=null).map(day=>[dateOnly(day.work_date),{
     hours:num(day.total_paid_hours),
     paidWorkedHours:num(day.paid_worked_hours),
+    paidLeaveByType:day.paid_leave_hours_by_type||{},
     leaveTypes:Object.entries(day.paid_leave_hours_by_type||{}).filter(([,hours])=>num(hours)>0).map(([type,hours])=>({
       label:leaveTypeLabel(type),
       hours:num(hours)
@@ -154,26 +155,38 @@ function leaveMatchesColumn(entry,type){
     ? !["holiday","vacation","sick","floating_holiday"].includes(entry.leave_type)
     : entry.leave_type===type
 }
-function leaveCell(day,type){
+function leaveColumnHours(map,type){
+  return type==="other"?otherTotal(map):num(map?.[type])
+}
+function adjustedLeaveMarkup(original,charged,originalMarkup=fmt(original)){
+  if(Math.round(num(original)*100)===Math.round(num(charged)*100))return originalMarkup;
+  return `<strong class="charged-leave" title="Leave charged after weekly cap">${num(charged).toFixed(2)}</strong><span class="original-leave" title="Original approved leave">${originalMarkup}</span>`
+}
+function leaveCell(day,type,adjustment){
   const items=(currentData.leave_entries||[]).filter(l=>dateOnly(l.leave_date_iso||l.leave_date)===day&&["pending","approved"].includes(l.status)&&leaveMatchesColumn(l,type));
   if(!items.length)return"<td></td>";
-  const pending=items.some(l=>l.status==="pending");
+  const pending=items.filter(l=>l.status==="pending"),approved=items.filter(l=>l.status==="approved");
   const canManage=has("add_employee_leave")&&has("void_employee_leave")&&currentData.can_edit_entries!==false&&(!selectedIsSelf()||selfApprovalRoleAllowed());
-  const content=items.map(l=>{
-    const label=`${num(l.hours).toFixed(2)}${l.status==="pending"?" P":""}`;
-    if(canManage&&l.status==="approved"){
+  const original=approved.reduce((sum,l)=>sum+num(l.hours),0);
+  const approvedMarkup=approved.map(l=>{
+    const label=num(l.hours).toFixed(2);
+    if(canManage){
       return `<button type="button" class="leave-entry-action" data-leave-id="${Number(l.id)}" title="Edit or void this leave entry" style="border:0;background:transparent;padding:0;color:inherit;text-decoration:underline;cursor:pointer;font:inherit">${label}</button>`;
     }
     return label;
   }).join(" + ");
-  return `<td class="${pending?"pending-cell":""}">${content}</td>`
+  const charged=adjustment?leaveColumnHours(adjustment.paidLeaveByType,type):original;
+  const content=[approved.length?adjustedLeaveMarkup(original,charged,approvedMarkup):"",pending.map(l=>`${num(l.hours).toFixed(2)} P`).join(" + ")].filter(Boolean).join(" + ");
+  return `<td class="${pending.length?"pending-cell":""}">${content}</td>`
 }
 function otherTotal(map){return Object.entries(map||{}).filter(([k])=>!["holiday","vacation","sick","floating_holiday"].includes(k)).reduce((a,[,v])=>a+num(v),0)}
 function totalRow(label,summary,klass,capped=false){
   const m=summary?.leave_hours_by_type||{};
+  const charged=capped?(summary?.adjusted_leave_hours_by_type||m):m;
+  const leaveDisplay=type=>adjustedLeaveMarkup(leaveColumnHours(m,type),leaveColumnHours(charged,type));
   const regular=num(summary?.total_worked_hours)+num(summary?.forced_lunch_hours)-num(summary?.overtime_hours);
   const ot=num(summary?.overtime_hours);
   const rawTotal=num(summary?.total_worked_hours)+num(summary?.total_leave_hours);
   const capAdjusted=capped?fmt(summary?.total_paid_hours):"";
-  return `<tr class="${klass} ${capped?"payroll-cap":"payroll-total"}"><td class="left" colspan="5">${esc(label)}</td><td>${fmt(regular)}</td><td>${num(summary?.forced_lunch_hours)>0?"-"+fmt(summary.forced_lunch_hours):""}</td><td>${fmt(ot)}</td><td>${fmt(m.holiday)}</td><td>${fmt(m.vacation)}</td><td>${fmt(m.sick)}</td><td>${fmt(m.floating_holiday)}</td><td>${fmt(otherTotal(m))}</td><td>${fmt(rawTotal)}</td><td><strong>${capAdjusted}</strong></td></tr>`
+  return `<tr class="${klass} ${capped?"payroll-cap":"payroll-total"}"><td class="left" colspan="5">${esc(label)}</td><td>${fmt(regular)}</td><td>${num(summary?.forced_lunch_hours)>0?"-"+fmt(summary.forced_lunch_hours):""}</td><td>${fmt(ot)}</td><td>${leaveDisplay("holiday")}</td><td>${leaveDisplay("vacation")}</td><td>${leaveDisplay("sick")}</td><td>${leaveDisplay("floating_holiday")}</td><td>${leaveDisplay("other")}</td><td>${fmt(rawTotal)}</td><td><strong>${capAdjusted}</strong></td></tr>`
 }
