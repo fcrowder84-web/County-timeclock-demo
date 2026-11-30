@@ -1,6 +1,7 @@
 "use strict";
 
 const OVERTIME_THRESHOLD_MINUTES = 40 * 60;
+const FLOATING_HOLIDAY_PROTECTION_EFFECTIVE_DATE = '2026-11-16';
 
 // For capped employees, regular Holiday is protected county-given time.
 // After Holiday, worked time consumes the cap, then taken leave follows priority.
@@ -29,7 +30,7 @@ function cappedPayWeight(type) {
   const key = normalizedLeaveType(type);
   if (isProtectedHoliday(type)) return CAPPED_PAY_PRIORITY.holiday;
   if (['sick', 'sick_leave'].includes(key)) return CAPPED_PAY_PRIORITY.sick;
-  if (isFloatingHoliday(type)) return CAPPED_PAY_PRIORITY.holiday;
+  if (isFloatingHoliday(type)) return CAPPED_PAY_PRIORITY.floating_holiday;
   if (['vacation', 'vacation_leave'].includes(key)) return CAPPED_PAY_PRIORITY.vacation;
   return CAPPED_PAY_PRIORITY.other;
 }
@@ -351,7 +352,8 @@ function summarizeTimecard({
       const holidayMinutes = leaveItems
         .filter(([type]) => isProtectedHoliday(type))
         .reduce((sum, [, hours]) => sum + Math.max(0, Math.round(number(hours) * 60)), 0);
-      const floatingMinutes = leaveItems.filter(([type]) => isFloatingHoliday(type))
+      const protectFloating = week.start_date >= FLOATING_HOLIDAY_PROTECTION_EFFECTIVE_DATE;
+      const floatingMinutes = leaveItems.filter(([type]) => protectFloating && isFloatingHoliday(type))
         .reduce((sum, [, hours]) => sum + Math.max(0, Math.round(number(hours) * 60)), 0);
       const regularHolidayMinutes = Math.min(holidayMinutes, weeklyCapMinutes);
       // Floating holiday is indivisible, even when protected leave alone exceeds the cap.
@@ -368,7 +370,7 @@ function summarizeTimecard({
         remainingHolidayMinutes -= usedMinutes;
       }
 
-      for (const [type, hours] of leaveItems.filter(([type]) => isFloatingHoliday(type))) {
+      for (const [type, hours] of leaveItems.filter(([type]) => protectFloating && isFloatingHoliday(type))) {
         if (number(hours) > 0) adjustedByType[type] = round2(number(hours));
       }
 
@@ -377,7 +379,7 @@ function summarizeTimecard({
         weeklyCapMinutes - protectedHolidayMinutes - Math.min(workedMinutes, allowedWorkedMinutes),
       );
       const weightedLeave = leaveItems
-        .filter(([type]) => !isProtectedHoliday(type) && !isFloatingHoliday(type))
+        .filter(([type]) => !isProtectedHoliday(type) && !(protectFloating && isFloatingHoliday(type)))
         .map(([type, hours]) => ({
           type,
           hours,
