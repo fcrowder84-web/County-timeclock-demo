@@ -16,6 +16,10 @@
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
+/* Show the daily payable total separately from worked/leave sources,
+   wrapping inside the existing yellow column instead of widening the table. */
+#timeRows .cap-paid-total { display: block; line-height: 1.2; }
+#timeRows .cap-paid-breakdown { display: block; margin-top: 2px; font-size: 10px; font-weight: normal; line-height: 1.25; white-space: normal; }
 /* Entire weekly totals are yellow; the payable figure uses a richer shade. */
 #timeRows tr.week-total > td { background: var(--payroll-week-yellow); border-top: 2px solid #cfb35e; }
 #timeRows tr.week-total.payroll-cap > td:last-child,
