@@ -295,7 +295,7 @@ assert.strictEqual(multipleLeaveTypesAtCap.weeks[0].adjusted_total_leave_hours, 
 assert.strictEqual(multipleLeaveTypesAtCap.weeks[0].total_paid_hours, 40);
 
 // Capped payroll allocation is deterministic and independent of leave insertion order:
-// worked (0), regular holiday (10), sick (20), floating holiday (30), vacation (40).
+// Before November 16, floating holiday follows sick leave in priority.
 const weightedLeaveAtCap = summarizeTimecard({
   payPeriodStart: '2026-10-05', weeklyHoursCap: 40,
   entries: [{ entry_date_iso:'2026-10-05', hours_worked:32 }],
@@ -686,3 +686,18 @@ assert.strictEqual(historicalHoliday.weeks[0].total_paid_hours, 40);
 console.log("timecard summary tests passed");
 
 
+
+const wholeFloat = summarizeTimecard({payPeriodStart:'2026-11-16',weeklyHoursCap:35,entries:[{entry_date_iso:'2026-11-16',hours_worked:32}],leaveEntries:[{leave_date_iso:'2026-11-17',leave_type:'floating_holiday',hours:7,status:'approved'}],weeklyCapExtraHours:[4,0]});
+assert.strictEqual(wholeFloat.weeks[0].adjusted_leave_hours_by_type.floating_holiday,7);
+assert.strictEqual(wholeFloat.weeks[0].max_cap_extra_hours,4);
+assert.strictEqual(wholeFloat.weeks[0].total_paid_hours,39);
+assert.strictEqual(capDay(wholeFloat,'2026-11-17').paid_leave_hours_by_type.floating_holiday,7);
+const smallCapFloat = summarizeTimecard({payPeriodStart:'2026-11-16',weeklyHoursCap:4,leaveEntries:[{leave_date_iso:'2026-11-17',leave_type:'floating_holiday',hours:7,status:'approved'}]});
+assert.strictEqual(smallCapFloat.weeks[0].total_paid_hours,7);
+assert.strictEqual(capDay(smallCapFloat,'2026-11-17').paid_leave_hours_by_type.floating_holiday,7);
+
+const boundaryFloat = summarizeTimecard({payPeriodStart:'2026-11-09',weeklyHoursCap:35,entries:[{entry_date_iso:'2026-11-09',hours_worked:32},{entry_date_iso:'2026-11-16',hours_worked:32}],leaveEntries:[{leave_date_iso:'2026-11-10',leave_type:'floating_holiday',hours:7,status:'approved'},{leave_date_iso:'2026-11-17',leave_type:'floating_holiday',hours:7,status:'approved'}]});
+assert.strictEqual(boundaryFloat.weeks[0].adjusted_leave_hours_by_type.floating_holiday,3);
+assert.strictEqual(boundaryFloat.weeks[1].adjusted_leave_hours_by_type.floating_holiday,7);
+assert.strictEqual(boundaryFloat.weeks[0].regular_worked_hours,32);
+assert.strictEqual(boundaryFloat.weeks[1].regular_worked_hours,28);

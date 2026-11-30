@@ -34,8 +34,8 @@ async function recordWeeklyCapChange(client, {
   force = false,
 }) {
   if (!force && capsEqual(previousCap, weeklyHoursCap)) return false;
-  if (!['auto', 'current', 'next'].includes(targetPeriod)) {
-    const error = new Error('Select the current or next payroll period for a cap change');
+  if (!['auto', 'previous', 'current', 'next'].includes(targetPeriod)) {
+    const error = new Error('Select the previous, current or next payroll period for a cap change');
     error.statusCode = 400;
     throw error;
   }
@@ -55,7 +55,9 @@ async function recordWeeklyCapChange(client, {
   if (period.period_days !== 14) throw new Error('Weekly cap history requires a two-week payroll period');
   let effectiveDate = targetPeriod === 'next'
     ? shiftDate(period.pay_period_start, period.period_days)
-    : period.pay_period_start;
+    : targetPeriod === 'previous'
+      ? shiftDate(period.pay_period_start, -period.period_days)
+      : period.pay_period_start;
 
   // The employee row is locked by each caller. Lock the affected approval rows
   // as well so finalization and cap changes cannot cross in flight.

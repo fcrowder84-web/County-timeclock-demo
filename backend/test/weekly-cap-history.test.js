@@ -24,7 +24,7 @@ assert(authSource.includes("await client.query('BEGIN')"));
 assert(authSource.includes('FOR UPDATE'));
 assert(directorySource.includes('FOR UPDATE'));
 
-function fakeDatabase(initialEmployees=[],{currentDate='2026-10-07',approvals=[]}={}){
+function fakeDatabase(initialEmployees=[],{currentDate='2026-10-07',anchorDate='2026-09-14',approvals=[]}={}){
   let committed={employees:initialEmployees.map(row=>({...row})),history:[],approvals:structuredClone(approvals),nextId:10};
   const queries=[];
   let failHistory=false;
@@ -38,7 +38,7 @@ function fakeDatabase(initialEmployees=[],{currentDate='2026-10-07',approvals=[]
           if(q==='COMMIT'){committed=transaction;transaction=null;return {rows:[]};}
           if(q==='ROLLBACK'){transaction=null;return {rows:[]};}
           const state=transaction||committed;
-          if(q.includes('FROM settings')) return {rows:[{anchor_date_iso:'2026-09-14',period_days:14,
+          if(q.includes('FROM settings')) return {rows:[{anchor_date_iso:anchorDate,period_days:14,
             current_date_iso:args[0] ? args[0].slice(0,10) : currentDate}]};
           if(q.includes('FROM departments'))return {rows:[]};
           if(q.startsWith('INSERT INTO departments'))return {rows:[{id:1}]};
@@ -97,6 +97,15 @@ function functionsFor(db){
 }
 
 (async()=>{
+  const retro=fakeDatabase([{id:7,portal_user_id:'person',employee_number:'7',weekly_hours_cap:null,active:true}],{currentDate:'2026-11-30',anchorDate:'2026-09-21'});
+  retro.state.history.push({employee_id:7,effective_date:'2026-09-14',weekly_hours_cap:null,source:'production-baseline'});
+  await functionsFor(retro).syncPortalUser({sub:'person',first_name:'A',last_name:'Person',employee_number:'7',weekly_hours_cap:35,weekly_hours_cap_target_period:'previous',weekly_hours_cap_changed_at:'2026-11-30T15:00:00Z'});
+  assert.strictEqual(retro.state.history.at(-1).effective_date,'2026-11-16');
+  const retroHistory=retro.state.history.map(row=>({effective_date_iso:row.effective_date,weekly_hours_cap:row.weekly_hours_cap}));
+  for(const [start,expected] of [['2026-11-02',null],['2026-11-16',35],['2026-11-30',35]]) assert.deepStrictEqual(summarizeTimecard({payPeriodStart:start,weeklyHoursCapHistory:retroHistory}).weekly_hours_caps,[expected,expected]);
+  const lockedRetro=fakeDatabase([{id:7,portal_user_id:'person',employee_number:'7',weekly_hours_cap:null,active:true}],{currentDate:'2026-11-30',anchorDate:'2026-09-21',approvals:[{employee_id:7,pay_period_start:'2026-11-16',pay_period_end_iso:'2026-11-29',status:'payroll_finalized'}]});
+  await assert.rejects(functionsFor(lockedRetro).syncPortalUser({sub:'person',first_name:'A',last_name:'Person',weekly_hours_cap:35,weekly_hours_cap_target_period:'previous'}),/selected payroll period affects/);
+  assert.strictEqual(lockedRetro.state.employees[0].weekly_hours_cap,null);
   const db=fakeDatabase([{id:7,portal_user_id:'person',employee_number:'7',weekly_hours_cap:40,active:true}]);
   db.state.history.push({employee_id:7,effective_date:'2026-09-14',weekly_hours_cap:40,source:'production-baseline'});
   const {syncPortalUser,upsertDirectoryEmployee}=functionsFor(db);
