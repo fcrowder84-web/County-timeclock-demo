@@ -295,7 +295,7 @@ assert.strictEqual(multipleLeaveTypesAtCap.weeks[0].adjusted_total_leave_hours, 
 assert.strictEqual(multipleLeaveTypesAtCap.weeks[0].total_paid_hours, 40);
 
 // Capped payroll allocation is deterministic and independent of leave insertion order:
-// worked (0), regular holiday (10), sick (20), floating holiday (30), vacation (40).
+// regular and floating holidays first, then worked hours, sick and vacation.
 const weightedLeaveAtCap = summarizeTimecard({
   payPeriodStart: '2026-10-05', weeklyHoursCap: 40,
   entries: [{ entry_date_iso:'2026-10-05', hours_worked:32 }],
@@ -312,8 +312,8 @@ assert.strictEqual(weightedLeaveAtCap.weeks[0].leave_hours_by_type['floating hol
 assert.strictEqual(weightedLeaveAtCap.weeks[0].leave_hours_by_type.sick, 4);
 assert.strictEqual(weightedLeaveAtCap.weeks[0].leave_hours_by_type['regular holiday leave'], 4);
 assert.strictEqual(weightedLeaveAtCap.weeks[0].adjusted_leave_hours_by_type['regular holiday leave'], 4);
-assert.strictEqual(weightedLeaveAtCap.weeks[0].adjusted_leave_hours_by_type.sick, 4);
-assert.strictEqual(weightedLeaveAtCap.weeks[0].adjusted_leave_hours_by_type['floating holiday'], undefined);
+assert.strictEqual(weightedLeaveAtCap.weeks[0].adjusted_leave_hours_by_type.sick, undefined);
+assert.strictEqual(weightedLeaveAtCap.weeks[0].adjusted_leave_hours_by_type['floating holiday'], 4);
 assert.strictEqual(weightedLeaveAtCap.weeks[0].adjusted_leave_hours_by_type.vacation, undefined);
 assert.strictEqual(weightedLeaveAtCap.weeks[0].adjusted_total_leave_hours, 8);
 assert.strictEqual(weightedLeaveAtCap.weeks[0].leave_hours_reduced_by_cap, 12);
@@ -686,3 +686,12 @@ assert.strictEqual(historicalHoliday.weeks[0].total_paid_hours, 40);
 console.log("timecard summary tests passed");
 
 
+
+const wholeFloat = summarizeTimecard({payPeriodStart:'2026-10-05',weeklyHoursCap:35,entries:[{entry_date_iso:'2026-10-05',hours_worked:32}],leaveEntries:[{leave_date_iso:'2026-10-06',leave_type:'floating_holiday',hours:7,status:'approved'}],weeklyCapExtraHours:[4,0]});
+assert.strictEqual(wholeFloat.weeks[0].adjusted_leave_hours_by_type.floating_holiday,7);
+assert.strictEqual(wholeFloat.weeks[0].max_cap_extra_hours,4);
+assert.strictEqual(wholeFloat.weeks[0].total_paid_hours,39);
+assert.strictEqual(capDay(wholeFloat,'2026-10-06').paid_leave_hours_by_type.floating_holiday,7);
+const smallCapFloat = summarizeTimecard({payPeriodStart:'2026-10-05',weeklyHoursCap:4,leaveEntries:[{leave_date_iso:'2026-10-06',leave_type:'floating_holiday',hours:7,status:'approved'}]});
+assert.strictEqual(smallCapFloat.weeks[0].total_paid_hours,7);
+assert.strictEqual(capDay(smallCapFloat,'2026-10-06').paid_leave_hours_by_type.floating_holiday,7);
