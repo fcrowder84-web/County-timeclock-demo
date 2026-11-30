@@ -114,13 +114,26 @@ function capAdjustedDaily(summary){
   const caps=summary?.weekly_hours_caps||[summary?.weekly_hours_cap,summary?.weekly_hours_cap];
   return Object.fromEntries((summary?.cap_adjusted_days||[]).filter((_,index)=>caps[Math.floor(index/7)]!=null).map(day=>[dateOnly(day.work_date),{
     hours:num(day.total_paid_hours),
-    leaveTypes:Object.entries(day.paid_leave_hours_by_type||{}).filter(([,hours])=>num(hours)>0).map(([type])=>leaveTypeLabel(type))
+    paidWorkedHours:num(day.paid_worked_hours),
+    leaveTypes:Object.entries(day.paid_leave_hours_by_type||{}).filter(([,hours])=>num(hours)>0).map(([type,hours])=>({
+      label:leaveTypeLabel(type),
+      hours:num(hours)
+    }))
   }]))
 }
 function capAdjustedDisplay(adjustment){
   if(!adjustment)return"";
-  const amount=fmt(adjustment.hours);
-  return adjustment.leaveTypes?.length?esc(`${amount} ${adjustment.leaveTypes.join(" + ")}`):amount
+  const amount=fmt(adjustment.hours),leaveTypes=adjustment.leaveTypes||[];
+  if(!leaveTypes.length)return amount;
+  const worked=num(adjustment.paidWorkedHours);
+  if(!worked&&leaveTypes.length===1)return esc(`${amount} ${leaveTypes[0].label}`);
+  // The yellow cell must distinguish paid worked time from each charged leave type.
+  // Use the server's cap-adjusted allocation rather than the original leave request.
+  const parts=[
+    ...(worked>0?[`${worked.toFixed(2)} Worked`]:[]),
+    ...leaveTypes.map(type=>`${num(type.hours).toFixed(2)} ${type.label}`)
+  ];
+  return `<span class="cap-paid-total">${esc(amount)} Total</span><span class="cap-paid-breakdown">${esc(parts.join(" / "))}</span>`
 }
 function incompleteHoursDisplay(hours,incomplete){return incomplete?(num(hours)?`${fmt(hours)} · INCOMPLETE`:"INCOMPLETE"):fmt(hours)}
 function punchCells(day,entries){

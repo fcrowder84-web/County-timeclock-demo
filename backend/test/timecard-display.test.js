@@ -119,6 +119,37 @@ const cappedWithLeave = summarizeTimecard({
 const leaveRows = renderedRows(cappedWithLeave, workWithLeave, sickLeave);
 assert(leaveRows[4].endsWith('<td><strong>8.00</strong></td><td><strong>4.00 Sick</strong></td>'));
 assert(leaveRows[7].endsWith('<td>44.00</td><td><strong>40.00</strong></td>'));
+
+/* Regression: a partially worked, capped day must never label all paid hours as leave.
+   7 + 7.25 worked on Mon/Tue, 4 worked + 3 vacation Wed, 7 holiday Thu/Fri,
+   and a 35-hour cap reduce the Wednesday charged vacation to 2.75 hours. */
+const splitWork = [
+  { entry_date_iso: dates[0], hours_worked: 7 },
+  { entry_date_iso: dates[1], hours_worked: 7.25 },
+  { entry_date_iso: dates[2], hours_worked: 4 },
+];
+const splitLeave = [
+  { leave_date_iso: dates[2], leave_type: 'vacation', hours: 3, status: 'approved' },
+  { leave_date_iso: dates[3], leave_type: 'holiday', hours: 7, status: 'approved' },
+  { leave_date_iso: dates[4], leave_type: 'holiday', hours: 7, status: 'approved' },
+];
+const splitSummary = summarizeTimecard({
+  payPeriodStart: dates[0], weeklyHoursCap: 35, entries: splitWork, leaveEntries: splitLeave,
+});
+const splitDay = helpers.capAdjustedDaily(splitSummary)[dates[2]];
+assert.strictEqual(splitDay.hours, 6.75);
+assert.strictEqual(splitDay.paidWorkedHours, 4);
+assert.strictEqual(splitDay.leaveTypes[0].hours, 2.75);
+const splitCell = helpers.capAdjustedDisplay(splitDay);
+assert(splitCell.includes('6.75 Total'), 'yellow cell retains combined paid total');
+assert(splitCell.includes('4.00 Worked / 2.75 Vacation'), 'worked and charged vacation hours are distinct');
+assert(!splitCell.includes('6.75 Vacation'), 'paid total must not masquerade as leave');
+assert(renderedRows(splitSummary, splitWork, splitLeave)[2].includes(splitCell));
+assert(helpers.capAdjustedDisplay({
+  hours: 3, paidWorkedHours: 0,
+  leaveTypes: [{ label: 'Vacation', hours: 1 }, { label: 'Sick', hours: 2 }],
+}).includes('1.00 Vacation / 2.00 Sick'), 'different leave types must show their own charged amounts');
+
 const incompleteEntry = { entry_date_iso: dates[0], clock_in: '2026-10-05T08:00:00-04:00', clock_out: null, hours_worked: null };
 const completeEntry = { entry_date_iso: dates[0], clock_in: '2026-10-05T12:00:00-04:00', clock_out: '2026-10-05T15:00:00-04:00', hours_worked: 3 };
 const incompleteSummary = summarizeTimecard({ payPeriodStart: dates[0], entries: [incompleteEntry, completeEntry], asOf: '2026-10-18T12:00:00-04:00' });
