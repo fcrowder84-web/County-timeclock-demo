@@ -4,6 +4,7 @@ const express=require('express');
 const {createMobilePairingStore}=require('../lib/mobile-pairing');
 const {normalizePermissions}=require('../lib/permissions');
 const reviewerAuth=require('../lib/reviewer-auth');
+const {createReviewerRateLimit}=require('../lib/reviewer-rate-limit');
 
 function effectiveEmployeePermissions(permissions){
   // Permission checkboxes are independent capabilities. Role presets choose a
@@ -13,8 +14,9 @@ function effectiveEmployeePermissions(permissions){
 }
 
 function requestAddress(req){
-  const forwarded=String(req.headers?.['x-forwarded-for']||'').split(',')[0].trim();
-  return forwarded||String(req.headers?.['x-real-ip']||req.ip||req.socket?.remoteAddress||'unknown');
+  // Backend is reached only through the packaged Nginx or loopback port.
+  // Never trust client-supplied forwarding headers for authentication limits.
+  return String(req.socket?.remoteAddress||req.ip||'unknown');
 }
 
 function trustedDeviceSecret(){
@@ -68,6 +70,7 @@ function createAuthRouter({
 }){
   const router=express.Router();
   const mobilePairing=createMobilePairingStore();
+  const reviewerLimit=createReviewerRateLimit();
 
   router.post('/logout',requireUser,async(req,res)=>{
     const token=getBearerToken(req);
@@ -147,11 +150,17 @@ function createAuthRouter({
     try{
       const address=requestAddress(req);
       const cfg=reviewerAuth.config();
+      const normalCode=mobilePairing.hasActiveCode(req.body?.code);
+      if(cfg && !normalCode && !reviewerLimit.check()){
+        await audit(null,'google_review_login_failed','employee',null,{source_ip:address,reason:'aggregate_rate_limit'});
+        return res.status(429).json({error:'Too many incorrect code attempts. Try again later.',code:'RATE_LIMIT'});
+      }
       if(cfg && reviewerAuth.matches(req.body?.code,cfg)){
         mobilePairing.checkRateLimit(address);
         const user=await getUserById(cfg.id);
         if(!reviewerAuth.eligible(user,cfg)){
           mobilePairing.recordFailure(address);
+          reviewerLimit.fail();
           await audit(null,'google_review_login_failed','employee',null,{source_ip:address,reason:'ineligible_account'});
           return res.status(401).json({error:'Invalid phone login code'});
         }
@@ -193,7 +202,8 @@ function createAuthRouter({
         permissions,
       });
     }catch(err){
-      if(reviewerAuth.config() && err.code==='INVALID_CODE'){
+      if(reviewerAuth.config() && !mobilePairing.hasActiveCode(req.body?.code) && ['INVALID_CODE','RATE_LIMIT'].includes(err.code)){
+        reviewerLimit.fail();
         await audit(null,'google_review_login_failed','employee',null,{source_ip:requestAddress(req),reason:'invalid_code'});
       }
       if(err.statusCode){
