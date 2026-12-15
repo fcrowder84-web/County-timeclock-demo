@@ -6,7 +6,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
   const router=express.Router();
   const gate=[requireUser,requireAnyPermission('app_admin')];
   const scope=async(user,id)=>canAccessEmployee(user,id,['app_admin']);
-  const projection="r.id::text AS id,r.employee_id,r.actor_employee_id,r.state,to_char(r.effective_date,'YYYY-MM-DD') AS effective_date,to_char(r.end_date,'YYYY-MM-DD') AS end_date,r.days,to_char(r.clock_in,'HH24:MI') AS clock_in,to_char(r.clock_out,'HH24:MI') AS clock_out,r.lunch_minutes,r.created_at";
+  const projection="r.id::text AS id,r.employee_id,r.actor_employee_id,r.state,to_char(r.effective_date,'YYYY-MM-DD') AS effective_date,to_char(r.end_date,'YYYY-MM-DD') AS end_date,r.days,substring(r.clock_in::text,1,5) AS clock_in,substring(r.clock_out::text,1,5) AS clock_out,r.lunch_minutes,r.created_at";
   function employeeId(value) {
     const n=Number(value);
     if(!Number.isSafeInteger(n)||n<=0||n>2147483647){const e=new Error('Invalid employee');e.statusCode=400;throw e;}
