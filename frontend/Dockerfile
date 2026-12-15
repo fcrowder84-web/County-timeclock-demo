@@ -1,6 +1,7 @@
 FROM nginx:alpine
 
-COPY default.conf /etc/nginx/conf.d/default.conf
+COPY default.conf /etc/nginx/templates/default.conf.template
+RUN mkdir -p /etc/nginx/trusted-proxies
 
 COPY index.html /usr/share/nginx/html/index.html
 COPY sso.html /usr/share/nginx/html/sso.html

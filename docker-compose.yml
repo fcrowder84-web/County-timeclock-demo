@@ -43,6 +43,7 @@ services:
       GOOGLE_REVIEW_EMPLOYEE_ID: ${GOOGLE_REVIEW_EMPLOYEE_ID:-}
       GOOGLE_REVIEW_PIN_HASH: ${GOOGLE_REVIEW_PIN_HASH:-}
       GOOGLE_REVIEW_REVOCATION_ID: ${GOOGLE_REVIEW_REVOCATION_ID:-}
+      TIMECLOCK_PROXY_SECRET: ${TIMECLOCK_PROXY_SECRET:-}
       PORTAL_DIRECTORY_URL: ${PORTAL_DIRECTORY_URL}
       PORTAL_DIRECTORY_API_KEY: ${PORTAL_DIRECTORY_API_KEY:?PORTAL_DIRECTORY_API_KEY is required}
       PORTAL_SYNC_INTERVAL_MINUTES: ${PORTAL_SYNC_INTERVAL_MINUTES:-5}
@@ -66,6 +67,10 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    environment:
+      TIMECLOCK_PROXY_SECRET: ${TIMECLOCK_PROXY_SECRET:-}
+    volumes:
+      - ./config/trusted-reverse-proxies.conf:/etc/nginx/trusted-proxies/reverse-proxies.conf:ro
     ports:
       - "8080:80"
     healthcheck:

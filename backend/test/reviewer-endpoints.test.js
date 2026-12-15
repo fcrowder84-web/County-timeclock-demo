@@ -11,7 +11,8 @@ const reviewerAuth=require('../lib/reviewer-auth');
 
 async function main(){
   const pin='012345';
-  Object.assign(process.env,{GOOGLE_REVIEW_ENABLED:'true',GOOGLE_REVIEW_EXPIRES_AT:'2030-01-01T00:00:00Z',GOOGLE_REVIEW_EMPLOYEE_ID:'17',GOOGLE_REVIEW_PIN_HASH:crypto.createHash('sha256').update(pin).digest('hex'),GOOGLE_REVIEW_REVOCATION_ID:'review_epoch_123456789',TIMECLOCK_DEVICE_SECRET:'x'.repeat(40)});
+  Object.assign(process.env,{GOOGLE_REVIEW_ENABLED:'true',GOOGLE_REVIEW_EXPIRES_AT:'2030-01-01T00:00:00Z',GOOGLE_REVIEW_EMPLOYEE_ID:'17',GOOGLE_REVIEW_PIN_HASH:crypto.createHash('sha256').update(pin).digest('hex'),GOOGLE_REVIEW_REVOCATION_ID:'review_epoch_123456789',TIMECLOCK_DEVICE_SECRET:'x'.repeat(40),TIMECLOCK_PROXY_SECRET:'p'.repeat(40)});
+  const proxyHeaders=(address='198.51.100.10')=>({'x-real-ip':address,'x-timeclock-proxy-peer':'192.0.2.10','x-timeclock-proxy-secret':process.env.TIMECLOCK_PROXY_SECRET});
   let user={id:17,active:true,is_active:true,role:'employee',auth_source:'legacy',first_name:'Test',last_name:'Employee',portal_permissions:['app_admin']};
   const sessions=createSessionStore({ttlMs:60000});
   const source=fs.readFileSync(require.resolve('../server'),'utf8');
@@ -23,24 +24,25 @@ async function main(){
   app.get('/admin',requireUser,(req,res)=>req.user.permissions.includes('app_admin')?res.sendStatus(200):res.sendStatus(403));
   const server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
   const base=`http://127.0.0.1:${server.address().port}`;
-  const post=(path,body)=>fetch(base+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  const post=(path,body,address)=>fetch(base+path,{method:'POST',headers:{'content-type':'application/json',...proxyHeaders(address)},body:JSON.stringify(body)});
   const get=(path,token)=>fetch(base+path,{headers:{authorization:`Bearer ${token}`}});
   try{
+    assert.strictEqual((await fetch(base+'/auth/mobile-code/redeem',{method:'POST',headers:{'content-type':'application/json','x-real-ip':'198.51.100.44'},body:JSON.stringify({code:pin})})).status,503);
     assert.strictEqual((await post('/auth/mobile-code/redeem',{code:'111111'})).status,400);
     for(let i=0;i<20;i++){
-      const attempt=await fetch(base+'/auth/mobile-code/redeem',{method:'POST',headers:{'content-type':'application/json','x-forwarded-for':`198.51.100.${i}`},body:JSON.stringify({code:'111111'})});
+      const attempt=await fetch(base+'/auth/mobile-code/redeem',{method:'POST',headers:{'content-type':'application/json',...proxyHeaders(),'x-forwarded-for':`198.51.100.${i}`},body:JSON.stringify({code:'111111'})});
       assert([400,429].includes(attempt.status));
     }
     assert.strictEqual((await post('/auth/mobile-code/redeem',{code:pin})).status,429);
     user={id:18,active:true,is_active:true,role:'employee',auth_source:'legacy',first_name:'Normal',last_name:'Employee'};
     const normalSession=sessions.create(18,['access']);
-    const issued=await fetch(base+'/auth/mobile-code',{method:'POST',headers:{authorization:`Bearer ${normalSession}`,'content-type':'application/json'},body:'{}'});
+    const issued=await fetch(base+'/auth/mobile-code',{method:'POST',headers:{authorization:`Bearer ${normalSession}`,'content-type':'application/json',...proxyHeaders('198.51.100.20')},body:'{}'});
     assert.strictEqual(issued.status,200);
     const normalCode=(await issued.json()).code;
     // The aggregate reviewer limit does not itself block a valid one-time pairing code.
     // The shared peer-address limiter may still block it after many failures.
-    const normalResult=await post('/auth/mobile-code/redeem',{code:normalCode});
-    assert([200,429].includes(normalResult.status));
+    const normalResult=await post('/auth/mobile-code/redeem',{code:normalCode},'198.51.100.20');
+    assert.strictEqual(normalResult.status,200);
     user={id:17,active:true,is_active:true,role:'employee',auth_source:'legacy',first_name:'Test',last_name:'Employee',portal_permissions:['app_admin']};
     // A fresh router below exercises successful redemption separately.
   }finally{server.close();}
@@ -50,7 +52,7 @@ async function main(){
   app2.get('/admin',requireUser,(req,res)=>req.user.permissions.includes('app_admin')?res.sendStatus(200):res.sendStatus(403));
   const server2=await new Promise(resolve=>{const s=app2.listen(0,'127.0.0.1',()=>resolve(s));});
   const base2=`http://127.0.0.1:${server2.address().port}`;
-  const post2=(path,body)=>fetch(base2+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  const post2=(path,body)=>fetch(base2+path,{method:'POST',headers:{'content-type':'application/json',...proxyHeaders()},body:JSON.stringify(body)});
   const get2=(path,token)=>fetch(base2+path,{headers:{authorization:`Bearer ${token}`}});
   try{
     const redeemed=await post2('/auth/mobile-code/redeem',{code:pin});assert.strictEqual(redeemed.status,200);

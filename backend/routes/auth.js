@@ -5,6 +5,7 @@ const {createMobilePairingStore}=require('../lib/mobile-pairing');
 const {normalizePermissions}=require('../lib/permissions');
 const reviewerAuth=require('../lib/reviewer-auth');
 const {createReviewerRateLimit}=require('../lib/reviewer-rate-limit');
+const {clientAddress}=require('../lib/client-address');
 
 function effectiveEmployeePermissions(permissions){
   // Permission checkboxes are independent capabilities. Role presets choose a
@@ -14,9 +15,7 @@ function effectiveEmployeePermissions(permissions){
 }
 
 function requestAddress(req){
-  // Backend is reached only through the packaged Nginx or loopback port.
-  // Never trust client-supplied forwarding headers for authentication limits.
-  return String(req.socket?.remoteAddress||req.ip||'unknown');
+  return clientAddress(req);
 }
 
 function trustedDeviceSecret(){
