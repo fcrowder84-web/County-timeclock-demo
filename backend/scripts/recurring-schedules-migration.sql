@@ -1,4 +1,4 @@
--- Phase 1: immutable schedule revisions only; no time entries or approvals.
+-- Immutable schedule revisions and generation provenance; migration creates no punches or approvals.
 BEGIN;
 CREATE TABLE recurring_schedule_revisions (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
