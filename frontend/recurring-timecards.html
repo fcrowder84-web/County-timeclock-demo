@@ -3,8 +3,8 @@
 body{font:16px Segoe UI,Arial,sans-serif;background:#f4f7fb;color:#1f2937;margin:0}main{max-width:1050px;margin:auto;padding:28px}h1,h2{color:#17324d}section{background:white;border:1px solid #dbe3ee;border-radius:12px;padding:20px;margin:15px 0}label{display:block;margin:10px 0}input,select,button{font:inherit;padding:8px}button{background:#1f5f8b;color:white;border:0;border-radius:6px;cursor:pointer;margin:4px}button:disabled{opacity:.5}fieldset{border:1px solid #dbe3ee;margin:12px 0}fieldset label{display:inline-block;margin:8px}.row{display:flex;flex-wrap:wrap;gap:16px}.muted{color:#59677a}.error{color:#a12626}#history li,#scheduleList li{margin:10px 0}a{color:#1f5f8b}@media(max-width:700px){main{padding:65px 14px 20px}}
 </style></head><body><main>
 <a href="/settings.html">← Settings</a><h1>Recurring Timecards</h1>
-<p>Manage planned work schedules. This first phase does not create time entries, submit timecards or approve payroll.</p>
-<p id="status" role="status" aria-live="polite"></p>
+<p>Manage planned work schedules. Automatic generation creates scheduled entries after a completed workday when enabled. It never submits or approves payroll.</p>
+<p id="generationStatus" class="muted"></p><p id="status" role="status" aria-live="polite"></p>
 <div id="management" hidden>
 <section><h2>Saved schedules</h2><p class="muted">Latest saved revision, including future changes. Removed schedules retain their history.</p><ul id="scheduleList"></ul></section>
 <section><h2>Add or edit schedule</h2>
