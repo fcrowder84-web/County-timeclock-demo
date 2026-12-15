@@ -19,4 +19,16 @@ async function recurringConflictDays(db,employeeId,period){
    ORDER BY work_date`,[employeeId,period.pay_period_start,period.pay_period_end]);
   return r.rows.map(row=>row.work_date);
 }
-module.exports={recurringConflictDays};
+// Detect conflicts within the exact displayed data, even if a later database
+// read happens to see a newer revision of the timecard.
+function displayedRecurringConflictDays(entries,leaves){
+  const dateOf=r=>String(r.entry_date_iso||r.work_date_iso||'').slice(0,10);
+  const days=new Set(entries.filter(r=>r.system_generated).map(dateOf).filter(Boolean));
+  return [...days].filter(day=>entries.some(r=>!r.system_generated&&dateOf(r)===day)
+    ||leaves.some(r=>r.status==='approved'&&String(r.leave_date_iso||r.leave_date||'').slice(0,10)===day&&Number(r.hours??Number(r.quarter_hours)/4)>0)).sort();
+}
+async function visibleRecurringConflictDays(db,id,period,entries,leaves){
+  if(!entries.some(r=>r.system_generated))return [];
+  return [...new Set([...displayedRecurringConflictDays(entries,leaves),...await recurringConflictDays(db,id,period)])].sort();
+}
+module.exports={recurringConflictDays,displayedRecurringConflictDays,visibleRecurringConflictDays};
