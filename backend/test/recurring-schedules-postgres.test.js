@@ -7,6 +7,7 @@ const path=require('node:path');
 const express=require('express');
 const {Pool}=require('pg');
 const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
+const {persistCandidate,findGeneration}=require('../lib/recurring-generation-store');
 const {canManageTeamStructureScope}=require('../lib/team-scope');
 const {userHasPermission}=require('../lib/permissions');
 
@@ -23,7 +24,7 @@ async function main(){
       CREATE TABLE employees(id integer PRIMARY KEY,department_id integer,first_name text,last_name text,active boolean,is_active boolean);
       CREATE TABLE timeclock_audit_log(id serial PRIMARY KEY,actor_employee_id integer,action text,target_type text,target_id text,details jsonb);
       CREATE TABLE pay_period_approvals(employee_id integer,pay_period_start date,pay_period_end date,status text,employee_signed_at timestamptz,supervisor_approved_at timestamptz,payroll_finalized_at timestamptz);
-      CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamptz,clock_out timestamptz,deleted_at timestamptz);
+      CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamptz,clock_out timestamptz,deleted_at timestamptz,notes text,status text);
       CREATE TABLE leave_entries(employee_id integer,leave_date date,status text,quarter_hours integer);
       CREATE TABLE time_change_requests(employee_id integer,time_entry_id integer,status text,requested_clock_in timestamptz,requested_clock_out timestamptz);
       CREATE TABLE forced_lunch_waiver_requests(employee_id integer,work_date date,status text);
@@ -33,7 +34,8 @@ async function main(){
       GRANT USAGE ON SCHEMA public TO timeclock_app;
       GRANT SELECT ON ALL TABLES IN SCHEMA public TO timeclock_app;
       GRANT SELECT,UPDATE ON employees TO timeclock_app;
-      GRANT INSERT ON timeclock_audit_log TO timeclock_app;
+      GRANT INSERT ON timeclock_audit_log,time_entries TO timeclock_app;
+      GRANT USAGE,SELECT ON SEQUENCE time_entries_id_seq TO timeclock_app;
       GRANT USAGE,SELECT ON SEQUENCE timeclock_audit_log_id_seq TO timeclock_app;
     `);
     await owner.query(fs.readFileSync(path.join(__dirname,'../scripts/recurring-schedules-migration.sql'),'utf8'));
@@ -96,6 +98,44 @@ async function main(){
     assert.equal(byDate['2026-11-30'].reason,'existing_or_voided_entry');
     assert.equal(byDate['2026-12-01'].reason,'timecard_locked');
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM time_entries')).rows[0].n,1);
+    // Isolated persistence test. No HTTP endpoint or scheduler calls this
+    // helper. The production mutation-lock protocol is not complete yet.
+    const generate=async(plan)=>{
+      const c=await appPool.connect();
+      try{
+        await c.query('BEGIN');
+        await c.query('SELECT id FROM employees WHERE id=2 FOR UPDATE');
+        const result=await persistCandidate(c,{employeeId:2,plan});
+        await c.query('COMMIT');
+        return result;
+      }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
+    };
+    const candidate=byDate['2026-11-23'];
+    const duplicate=await Promise.all([generate(candidate),generate(candidate)]);
+    assert.deepEqual(duplicate.map(x=>x.state).sort(),['generated','skipped']);
+    const recorded=await findGeneration(appPool,2,'2026-11-23');
+    assert.equal(recorded.entry_ids.length,2);
+    const generated=await owner.query('SELECT notes,status FROM time_entries WHERE id=ANY($1::int[])',[recorded.entry_ids]);
+    assert(generated.rows.every(r=>r.status==='closed'&&r.notes.startsWith('SYSTEM-GENERATED SCHEDULED TIME')));
+    assert.equal((await owner.query("SELECT count(*)::int AS n FROM timeclock_audit_log WHERE action='recurring_time_generated'")).rows[0].n,1);
+    // Physical deletion here is a stronger simulation than soft deletion:
+    // the durable mapping must remain and prevent recreation either way.
+    await owner.query('DELETE FROM time_entries WHERE id=ANY($1::int[])',[recorded.entry_ids]);
+    assert.equal((await generate(candidate)).reason,'already_processed');
+    const after=await call('/2/preview?start=2026-11-23&end=2026-11-23');
+    assert.equal(after.data.days[0].reason,'already_processed');
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM time_entries')).rows[0].n,1);
+    // Verify provenance itself cannot be removed through the app role.
+    await assert.rejects(appPool.query('DELETE FROM recurring_generation_days'),e=>e.code==='42501');
+    await assert.rejects(appPool.query('DELETE FROM recurring_generation_entries'),e=>e.code==='42501');
+    // A failure anywhere after reservation must roll back both the day and its entries.
+    const rollbackPreview=await call('/2/preview?start=2026-11-20&end=2026-11-20');
+    const rollbackPlan=rollbackPreview.data.days[0];assert.equal(rollbackPlan.state,'candidate');
+    await owner.query('REVOKE INSERT ON timeclock_audit_log FROM timeclock_app');
+    await assert.rejects(generate(rollbackPlan),e=>e.code==='42501');
+    assert.equal(await findGeneration(appPool,2,'2026-11-20'),null);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM time_entries')).rows[0].n,1);
+    await owner.query('GRANT INSERT ON timeclock_audit_log TO timeclock_app');
     console.log('Recurring schedules PostgreSQL integration tests: PASS');
   }finally{if(server)await new Promise(resolve=>server.close(resolve));if(appPool)await appPool.end();await owner.end();}
 }
