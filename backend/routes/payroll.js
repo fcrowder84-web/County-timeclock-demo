@@ -31,7 +31,7 @@ async function filterRowsByScope(rows,employeeIdKey,user,permissionKey,canAccess
   return visible;
 }
 
-async function finalizationState(db,employeeId,period,{lock=false}={}){
+async function finalizationState(db,employeeId,period,{lock=false,recurringConflictCheck=null}={}){
   const approvalResult=await db.query(
     `SELECT *
        FROM pay_period_approvals
@@ -103,6 +103,11 @@ async function finalizationState(db,employeeId,period,{lock=false}={}){
   if(Number(pendingLeave.rows[0]?.count||0)>0) blockers.push('Pending leave request remains');
   if(Number(pendingLunch.rows[0]?.count||0)>0) blockers.push('Pending lunch-waiver request remains');
 
+  if(recurringConflictCheck && !approval?.payroll_finalized_at){
+    const dates=await recurringConflictCheck(db,employeeId,period);
+    if(dates.length)blockers.push('Scheduled time conflicts with approved leave or manual punches on '+dates.join(', ')+'. Correct the generated entries before finalization.');
+  }
+
   if(approval?.supervisor_approved_at){
     const {summary}=await loadExtraHoursSummary(db,employeeId,period);
     if(summary.period.cap_extra_invalid) blockers.push('Approved extra hours exceed worked hours removed by the weekly cap');
@@ -118,6 +123,7 @@ function createPayrollRouter({
   audit,
   canAccessEmployee,
   getRequestedPayPeriod,
+  recurringConflictCheck=null,
 }) {
   const router = express.Router();
 
@@ -519,7 +525,7 @@ function createPayrollRouter({
         client=await pool.connect();
         await client.query('BEGIN');
         await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE',[employeeId]);
-        const state=await finalizationState(client,employeeId,period,{lock:true});
+        const state=await finalizationState(client,employeeId,period,{lock:true,recurringConflictCheck});
         if(state.approval?.payroll_finalized_at||state.approval?.status==='payroll_finalized'){
           await client.query('ROLLBACK');
           return res.json({message:'Timecard is already payroll finalized',approval:state.approval});
@@ -613,7 +619,7 @@ function createPayrollRouter({
         const blockers=[];
         const ready=[];
         for(const employee of authorized){
-          const state=await finalizationState(client,employee.id,period,{lock:true});
+          const state=await finalizationState(client,employee.id,period,{lock:true,recurringConflictCheck});
           if(state.approval?.payroll_finalized_at||state.approval?.status==='payroll_finalized'){
             continue;
           }
