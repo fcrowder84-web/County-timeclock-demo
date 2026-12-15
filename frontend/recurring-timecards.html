@@ -6,7 +6,7 @@ body{font:16px Segoe UI,Arial,sans-serif;background:#f4f7fb;color:#1f2937;margin
 <p>Manage planned work schedules. Automatic generation creates scheduled entries after a completed workday when enabled. It never submits or approves payroll.</p>
 <p id="generationStatus" class="muted"></p><p id="status" role="status" aria-live="polite"></p>
 <div id="management" hidden>
-<section><h2>Saved schedules</h2><p class="muted">Latest saved revision, including future changes. Removed schedules retain their history.</p><ul id="scheduleList"></ul></section>
+<section><h2>Saved schedules</h2><p class="muted">Current schedule and all pending effective-dated changes. The latest effective date wins; a new revision on that same date replaces the prior revision. Later pending changes remain in effect unless separately changed. Removed schedules retain their history.</p><ul id="scheduleList"></ul></section>
 <section><h2>Add or edit schedule</h2>
 <form id="scheduleForm">
 <label>Employee <select id="employee" required></select></label>
