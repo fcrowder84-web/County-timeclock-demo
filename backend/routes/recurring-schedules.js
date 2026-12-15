@@ -2,6 +2,7 @@
 const express = require('express');
 const {validateSchedule} = require('../lib/recurring-schedules');
 const {planDay,enumerateDays} = require('../lib/recurring-generation-plan');
+const {findGeneration} = require('../lib/recurring-generation-store');
 
 function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,canAccessEmployee}) {
   const router=express.Router();
@@ -59,6 +60,8 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       const plan=[];
       for(const day of dates){
         const args=[id,day];
+        const prior=await findGeneration(client,id,day);
+        if(prior){plan.push({work_date:day,revision_id:prior.revision_id,state:'blocked',reason:'already_processed'});continue;}
         const approvals=(await client.query(`SELECT status,employee_signed_at,supervisor_approved_at,payroll_finalized_at FROM pay_period_approvals WHERE employee_id=$1 AND $2::date BETWEEN pay_period_start AND pay_period_end`,args)).rows;
         const entries=(await client.query(`SELECT id FROM time_entries WHERE employee_id=$1 AND clock_in<($2::date+INTERVAL '1 day') AND (clock_in>=$2::date OR clock_out>$2::date) LIMIT 1`,args)).rows;
         const leaves=(await client.query(`SELECT status,quarter_hours FROM leave_entries WHERE employee_id=$1 AND leave_date=$2::date AND status IN ('pending','approved')`,args)).rows;
