@@ -22,7 +22,7 @@ async function processDay(pool,employeeId,day){
     await client.query(`LOCK TABLE employees, pay_period_approvals, time_entries,
       leave_entries, time_change_requests, forced_lunch_setting_history,
       forced_lunch_waiver_requests, forced_lunch_waivers, weekly_hours_cap_history,
-      weekly_cap_extra_hours IN EXCLUSIVE MODE NOWAIT`);
+      weekly_cap_extra_hours, settings IN EXCLUSIVE MODE NOWAIT`);
     const employee=(await client.query('SELECT id,active,is_active FROM employees WHERE id=$1 FOR UPDATE NOWAIT',[employeeId])).rows[0];
     if(!employee){await client.query('ROLLBACK');return {state:'skipped',reason:'employee_missing'};}
     const asOf=(await client.query('SELECT clock_timestamp() AS as_of')).rows[0].as_of;
