@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const {lockEmployeeMutation}=require('../lib/employee-mutation-lock');
 const {visibleRecurringConflictDays}=require('../lib/recurring-generation-conflicts');
 const { canEditPunch, hasPayrollOverride } = require('../lib/punch-edit-authority');
 const { summarizeTimecard } = require('../lib/timecard-summary');
@@ -623,6 +624,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       const client=await pool.connect();
       try{
         await client.query('BEGIN');
+        await lockEmployeeMutation(client,req.user.id);
         const found=await client.query(
           `SELECT *
              FROM time_change_requests
@@ -701,7 +703,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       const today=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
       if(workDate<today&&punches.length%2)return res.status(409).json({error:'Past dates must have complete in/out punch pairs before saving.'});
       const normalized=[];for(const v of punches){const t=String(v||'').trim();if(!t.startsWith(workDate+' ')||!validDate(t))return res.status(400).json({error:'Every punch must be a valid time on the selected date'});normalized.push(t);}
-      const client=await pool.connect();try{await client.query('BEGIN');const ar=await approvalForTimestamp(client,employeeId,workDate+' 12:00:00',true),approval=ar.rows[0]||null,payrollOverride=hasPayrollOverride(req.user);
+      const client=await pool.connect();try{await client.query('BEGIN');await lockEmployeeMutation(client,employeeId);const ar=await approvalForTimestamp(client,employeeId,workDate+' 12:00:00',true),approval=ar.rows[0]||null,payrollOverride=hasPayrollOverride(req.user);
         if(payrollOverride&&approval?.payroll_finalized_at&&!userHasPermission(req.user,'reopen_timecard')){await client.query('ROLLBACK');return res.status(403).json({error:'Reopen permission is required for a finalized timecard.'});}
         if(!payrollOverride){const unlocked=!approval?.supervisor_approved_at&&!approval?.payroll_finalized_at&&(!approval||['open','returned_to_employee','employee_submitted'].includes(approval.status));if(!unlocked){await client.query('ROLLBACK');return res.status(409).json({error:'This timecard is locked for supervisor editing. Return it to the correct stage before changing punches.'});}}
         const affected=await requireReopenForFinalized({db:client,user:req.user,employeeId,timestamps:[workDate+' 12:00:00'],canAccessEmployee});
@@ -733,6 +735,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        await lockEmployeeMutation(client,employeeId);
         const approvalResult = await approvalForTimestamp(client, employeeId, primaryTimestamp, true);
         const approval = approvalResult.rows[0] || null;
         if (payrollOverride && approval?.payroll_finalized_at && !userHasPermission(req.user,'reopen_timecard')) {
