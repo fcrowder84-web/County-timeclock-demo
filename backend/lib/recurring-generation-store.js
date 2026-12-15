@@ -1,7 +1,6 @@
 'use strict';
-// Draft generation persistence layer. Not invoked by a production route or job.
-// The caller must hold the employee lock and must recompute the plan under the
-// final shared mutation-lock protocol before calling persistCandidate().
+// Internal persistence helper. Only call in a transaction after revalidation
+// under the generation job's mutation locks. Never use a client-supplied plan.
 async function findGeneration(client,employeeId,day){
   const r=await client.query(`SELECT id::text AS id,revision_id::text AS revision_id,
     disposition,ARRAY(SELECT m.time_entry_id::text FROM recurring_generation_entries m WHERE m.generation_id=g.id ORDER BY m.time_entry_id) AS entry_ids FROM recurring_generation_days g WHERE employee_id=$1 AND work_date=$2::date`,[employeeId,day]);
