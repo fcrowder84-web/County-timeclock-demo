@@ -81,7 +81,7 @@ $('showHistory').onclick=async()=>{try{
  $('historyPanel').hidden=false;
 }catch(e){status(e.message,true);}};
 const reasonLabels={
- already_processed:'Previously generated or intentionally suppressed — no regeneration',no_active_schedule:'No active schedule',not_scheduled:'Not a scheduled workday',inactive_employee:'Employee inactive',
+ intentionally_suppressed:'Intentionally skipped — no automatic generation',already_processed:'Previously generated — no regeneration',no_active_schedule:'No active schedule',not_scheduled:'Not a scheduled workday',inactive_employee:'Employee inactive',
  day_not_complete:'Day has not ended',timecard_locked:'Timecard signed, approved or finalized',
  existing_or_voided_entry:'Existing or previously voided entry',pending_request:'Pending correction or lunch request',
  pending_leave:'Pending leave',county_holiday_calendar_missing:'County holiday calendar not configured for year',
@@ -100,6 +100,16 @@ $('previewGeneration').onclick=async()=>{
   for(const row of d.days){const li=document.createElement('li');li.textContent=row.work_date+' · '+row.state+' · '+(reasonLabels[row.reason]||row.reason)+(row.calculated_work_minutes!=null?' · '+(row.calculated_work_minutes/60).toFixed(2)+' calculated hours':'');$('generationResults').append(li);}
  }catch(e){status(e.message,true);}
  finally{$('previewGeneration').disabled=false;}
+};
+$('skipDay').onclick=async()=>{
+ const id=$('employee').value,day=$('skipDate').value,reason=$('skipReason').value.trim();
+ if(!id||!day||!reason)return status('Select an employee, date and reason.',true);
+ if(!confirm('Permanently skip automatic generation on '+day+'? Existing punches will not be changed.'))return;
+ $('skipDay').disabled=true;
+ try{
+  await api('/'+encodeURIComponent(id)+'/suppress',{method:'POST',body:JSON.stringify({work_date:day,reason})});
+  $('skipReason').value='';$('generationResults').replaceChildren();status('Date skipped. No punches changed.');
+ }catch(e){status(e.message,true);}finally{$('skipDay').disabled=false;}
 };
 load().catch(e=>status(e.message,true));
 })();
