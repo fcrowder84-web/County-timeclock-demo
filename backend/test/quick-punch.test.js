@@ -29,7 +29,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     const text = compact(sql);
     queries.push({ text, args });
     if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [] };
-    if (text.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE')) return { rows: [{id:7}] };
+    if (text.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE') || text.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries')) return { rows: [{id:7}] };
     if (text === 'SELECT clock_timestamp() AS punch_at') return { rows: [{punch_at:new Date('2026-08-20T12:00:00-04:00')}] };
     if (text === 'SELECT clock_timestamp() AS status_at') return { rows: [{status_at:new Date('2026-08-20T12:00:00-04:00')}] };
     if (text.includes('AS total_incomplete')) return { rows: [] };
@@ -101,6 +101,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       const text = compact(sql);
       outQueries.push({ text, args });
       if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [] };
+      if(text.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries'))return {rows:[{id:7}]};
       if (text.startsWith('SELECT * FROM time_entries') && text.includes('FOR UPDATE')) {
         return { rows: [{ id: 19, employee_id: 7, clock_in: '2026-09-23T08:44:00-04:00', clock_out: '2026-09-23T11:45:00-04:00', status: 'closed' }] };
       }
@@ -361,6 +362,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     async query(sql){
       const text=compact(sql);
       if(text==='BEGIN'||text==='ROLLBACK')return {rows:[]};
+      if(text.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries'))return {rows:[{id:7}]};
       if(text.startsWith('SELECT * FROM time_entries'))return {rows:[{
         id:35,employee_id:7,clock_in:'2026-10-18T08:00:00-04:00',
         clock_out:'2026-10-18T12:00:00-04:00',status:'closed',
