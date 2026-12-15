@@ -24,7 +24,7 @@ function localInstant(day,m) {
 }
 function selectedRevision(revisions,day) {
   return revisions.filter(r=>r.effective_date<=day)
-    .reduce((a,b)=>!a||BigInt(b.id)>BigInt(a.id)?b:a,null);
+    .reduce((a,b)=>!a||b.effective_date>a.effective_date||(b.effective_date===a.effective_date&&BigInt(b.id)>BigInt(a.id))?b:a,null);
 }
 function planDay({day,revisions,employee,approvals=[],entries=[],leaves=[],pendingCorrection=false,pendingLunch=false,lunchSettings=[],waivers=[],asOf=new Date()}) {
   const r=selectedRevision(revisions,day);
