@@ -6,7 +6,7 @@ const { fetchWeeklyCapHistory } = require('../lib/weekly-cap-history');
 const { fetchWeeklyExtraHours } = require('../lib/weekly-cap-extra-hours');
 const { loadExtraHoursSummary } = require('../lib/timecard-extra-approval');
 const { hasEmployeeSignoffOrOverride } = require('../lib/timecard-signoff');
-const {showPayrollTimecard}=require('../lib/payroll-visibility');
+const {decoratePayrollRow}=require('../lib/payroll-visibility');
 
 function positiveInt(value,label='employee'){
   const parsed=Number(value);
@@ -141,6 +141,7 @@ function createPayrollRouter({
              ppa.supervisor_override_reason,
              ppa.supervisor_approved_at,
              ppa.payroll_finalized_at,
+             EXISTS (SELECT 1 FROM time_entries worked_te WHERE worked_te.employee_id=e.id AND worked_te.deleted_at IS NULL AND worked_te.clock_out > worked_te.clock_in AND worked_te.clock_in >= $1::date AND worked_te.clock_in < ($2::date + INTERVAL '1 day')) AS has_recorded_worked_time,
              (EXISTS (SELECT 1 FROM time_entries te WHERE te.employee_id=e.id AND te.deleted_at IS NULL AND te.clock_out IS NULL AND te.clock_in >= $1::date AND te.clock_in < ($2::date + INTERVAL '1 day'))
               OR EXISTS (SELECT 1 FROM leave_entries le WHERE le.employee_id=e.id AND le.status='pending' AND le.leave_date BETWEEN $1::date AND $2::date)
               OR EXISTS (SELECT 1 FROM forced_lunch_waiver_requests flwr WHERE flwr.employee_id=e.id AND flwr.status='pending' AND flwr.work_date BETWEEN $1::date AND $2::date)
@@ -177,9 +178,10 @@ function createPayrollRouter({
         // Bound concurrency so a large employee directory does not exhaust the pool.
         for(let offset=0;offset<visible.length;offset+=8){
           await Promise.all(visible.slice(offset,offset+8).map(async row=>{
-            const {summary}=await loadExtraHoursSummary(pool,Number(row.id),period);
-            row.payable_hours=Number(summary.period?.total_paid_hours||0);
-            row.show_when_hiding_zero_hours=showPayrollTimecard(row);
+            await decoratePayrollRow(row,async()=>{
+              const {summary}=await loadExtraHoursSummary(pool,Number(row.id),period);
+              return summary;
+            },(err,failedRow)=>console.error('Payroll visibility calculation failed for employee',failedRow.id,err));
           }));
         }
         return res.json(visible);

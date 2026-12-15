@@ -737,6 +737,7 @@
                                 <span class="status-pill ${status.className}">
                                     ${status.text}
                                 </span>
+                                ${row.calculation_warning ? '<span class="status-pill status-bad" role="alert">Hours calculation needs review</span>' : ''}
                             </td>
 
                             <td>
