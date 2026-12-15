@@ -102,7 +102,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     getRequestedPayPeriod: async () => period,
     audit: async () => {},
     pool: {
-      connect: async () => { throw new Error('unexpected connect'); },
+      async connect(){const read=this.query;return {async query(sql,args){const q=compact(sql);if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))return {rows:[{id:7}]};return read(sql,args);},release(){}};},
       query: async () => ({ rows: [{ id: 1, employee_id: 99, clock_in: '2026-08-12T08:00:00Z' }] }),
     },
   });
@@ -128,7 +128,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     getRequestedPayPeriod: async () => period,
     audit: async () => {},
     pool: {
-      connect: async () => { throw new Error('unexpected connect'); },
+      async connect(){const read=this.query;return {async query(sql,args){const q=compact(sql);if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))return {rows:[{id:7}]};return read(sql,args);},release(){}};},
       query: async () => ({
         rows: [{
           id: 1,
@@ -165,7 +165,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     getRequestedPayPeriod: async () => period,
     audit: async (...args) => singleAudit.push(args),
     pool: {
-      connect: async () => { throw new Error('unexpected connect'); },
+      async connect(){const read=this.query;return {async query(sql,args){const q=compact(sql);if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))return {rows:[{id:7}]};return read(sql,args);},release(){}};},
       query: async (sql) => {
         const text = compact(sql);
         singleQueries.push(text);
