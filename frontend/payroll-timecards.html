@@ -196,7 +196,7 @@
 
     <div class="topbar">
         <button class="btn-primary" onclick="loadTimecards()">Refresh</button>
-        <button class="btn-print" onclick="window.print()">Print / Save PDF</button>
+        <button id="printButton" class="btn-print" disabled onclick="window.print()">Print / Save PDF</button>
         <button class="btn-home" onclick="goHome()">Home</button>
     </div>
 
@@ -307,7 +307,7 @@
         function punchList(entries) {
             const punches = [];
             entries.forEach(entry => {
-                if (entry.clock_in) punches.push(entry.clock_in);
+                if (entry.clock_in) punches.push(entry.clock_in+(entry.system_generated?' [SYSTEM GENERATED]':''));
                 punches.push(entry.clock_in_raw && entry.hours_worked == null ? "MISSING" : (entry.clock_out || "OPEN"));
             });
             return punches;
@@ -398,6 +398,7 @@
         async function loadTimecards() {
             const response = await apiFetch(`${apiBase}/payroll/print-timecards`);
             const data = await response.json();
+            if(!response.ok)throw new Error(data.error||'Unable to load payroll timecards');
             loadedPeriodStart = data.pay_period_start;
             const grouped = groupByEmployee(data.rows);
             const allLeaves = data.leave_entries || [];
@@ -431,9 +432,10 @@
                     </div>`;
             });
             document.getElementById("timecardsContainer").innerHTML = html;
+            document.getElementById("printButton").disabled=false;
         }
 
-        loadTimecards();
+        loadTimecards().catch(err=>{document.getElementById('timecardsContainer').textContent=err.message;});
     </script>
 
 <script src="/app-shell.js?v=20260923-1"></script>
