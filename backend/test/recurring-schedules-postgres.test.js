@@ -39,7 +39,7 @@ async function main(){
     await owner.query(fs.readFileSync(path.join(__dirname,'../scripts/recurring-schedules-migration.sql'),'utf8'));
     // Fixed historical revision for the dry-run; the UI/API intentionally cannot backdate.
     await owner.query(`INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,days,clock_in,clock_out,lunch_minutes)
-      VALUES (2,1,'active','2026-12-01',ARRAY[1,2,3,4,5]::smallint[],'08:00','17:00',60)`);
+      VALUES (2,1,'active','2026-11-01',ARRAY[1,2,3,4,5]::smallint[],'08:00','17:00',60)`);
     const appUrl=new URL(url);appUrl.username='timeclock_app';appUrl.password='recurring-test-only';
     appPool=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York'});
     const admins={global:{id:1,role:'admin',permissions:['app_admin'],app_admin_scope:'all',department_id:10},scoped:{id:1,role:'admin',permissions:['app_admin'],app_admin_scope:'own',department_id:10},regular:{id:2,role:'employee',permissions:['access'],department_id:10}};
@@ -74,28 +74,28 @@ async function main(){
     assert.equal((await owner.query("SELECT count(*)::int AS n FROM timeclock_audit_log WHERE target_id='3'")).rows[0].n,3);
     await assert.rejects(appPool.query("DELETE FROM recurring_schedule_revisions WHERE employee_id=3"),e=>e.code==='42501');
     await assert.rejects(appPool.query("UPDATE recurring_schedule_revisions SET state='active' WHERE employee_id=3"),e=>e.code==='42501');
-    // The historical preview is meaningful only if the fixture dates have elapsed.
-    if(listed.data.today>'2026-12-25'){
-      await owner.query(`INSERT INTO leave_entries VALUES(2,'2026-12-17','approved',32),(2,'2026-12-18','approved',16);
-        INSERT INTO time_entries(employee_id,clock_in,clock_out,deleted_at) VALUES(2,'2026-12-21 08:00-05','2026-12-21 17:00-05',now());
-        INSERT INTO pay_period_approvals VALUES(2,'2026-12-22','2026-12-22','payroll_finalized',now(),now(),now());`);
-      const preview=await call('/2/preview?start=2026-12-16&end=2026-12-25');
-      assert.equal(preview.status,200);
-      assert.equal(preview.data.read_only,true);
-      const byDate=Object.fromEntries(preview.data.days.map(d=>[d.work_date,d]));
-      assert.equal(byDate['2026-12-16'].calculated_work_minutes,480);
-      assert.equal(byDate['2026-12-17'].reason,'full_day_approved_leave');
-      assert.equal(byDate['2026-12-18'].reason,'partial_day_approved_leave');
-      assert.equal(byDate['2026-12-21'].reason,'existing_or_voided_entry');
-      assert.equal(byDate['2026-12-22'].reason,'timecard_locked');
-      assert.equal(byDate['2026-12-24'].reason,'county_holiday');
-      assert.equal((await owner.query('SELECT count(*)::int AS n FROM time_entries')).rows[0].n,1);
-    }else{
-      // Exercise the real SQL now, even before the historical dates elapse.
-      const preview=await call('/2/preview?start=2026-12-01&end=2026-12-02');
-      assert.equal(preview.status,200);assert.equal(preview.data.read_only,true);
-      assert.equal((await owner.query('SELECT count(*)::int AS n FROM time_entries')).rows[0].n,0);
-    }
+    // Audit failure must roll back the schedule revision.
+    await owner.query('REVOKE INSERT ON timeclock_audit_log FROM timeclock_app');
+    const auditFailure=await call('/3','global',{...payload,expected_revision_id:removed.data.id});
+    assert.equal(auditFailure.status,500);
+    assert.equal((await call('/3/history')).data.length,3);
+    await owner.query('GRANT INSERT ON timeclock_audit_log TO timeclock_app');
+
+    // Completed dates from the known 2026 county holiday calendar.
+    await owner.query(`INSERT INTO leave_entries VALUES(2,'2026-11-24','approved',32),(2,'2026-11-25','approved',16);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,deleted_at) VALUES(2,'2026-11-30 08:00-05','2026-11-30 17:00-05',now());
+      INSERT INTO pay_period_approvals VALUES(2,'2026-12-01','2026-12-01','payroll_finalized',now(),now(),now());`);
+    const preview=await call('/2/preview?start=2026-11-23&end=2026-12-01');
+    assert.equal(preview.status,200);
+    assert.equal(preview.data.read_only,true);
+    const byDate=Object.fromEntries(preview.data.days.map(d=>[d.work_date,d]));
+    assert.equal(byDate['2026-11-23'].calculated_work_minutes,480);
+    assert.equal(byDate['2026-11-24'].reason,'full_day_approved_leave');
+    assert.equal(byDate['2026-11-25'].reason,'partial_day_approved_leave');
+    assert.equal(byDate['2026-11-26'].reason,'county_holiday');
+    assert.equal(byDate['2026-11-30'].reason,'existing_or_voided_entry');
+    assert.equal(byDate['2026-12-01'].reason,'timecard_locked');
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM time_entries')).rows[0].n,1);
     console.log('Recurring schedules PostgreSQL integration tests: PASS');
   }finally{if(server)await new Promise(resolve=>server.close(resolve));if(appPool)await appPool.end();await owner.end();}
 }
