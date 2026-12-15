@@ -313,6 +313,8 @@
 
         <div id="payPeriodNavigator"></div>
 
+        <div class="card"><label style="display:flex;align-items:center;gap:10px;font-weight:700"><input id="hideZeroHourTimecards" type="checkbox" checked style="width:auto;margin:0" onchange="renderPayrollListing()">Hide Zero-Hour Timecards</label></div>
+
         <div id="employeeSelector"></div>
 
         <div id="summaryCards"></div>
@@ -607,7 +609,12 @@
                 await response.json();
 
             payrollRows = rows;
+            renderPayrollListing();
+        }
 
+        function renderPayrollListing() {
+            const hide = document.getElementById('hideZeroHourTimecards').checked;
+            const rows = hide ? payrollRows.filter(row => row.show_when_hiding_zero_hours !== false) : payrollRows;
             renderEmployeeSelector(rows);
             renderSummaryCards(rows);
             renderDepartmentSummary(rows);
@@ -730,6 +737,7 @@
                                 <span class="status-pill ${status.className}">
                                     ${status.text}
                                 </span>
+                                ${row.calculation_warning ? '<span class="status-pill status-bad" role="alert">Hours calculation needs review</span>' : ''}
                             </td>
 
                             <td>
