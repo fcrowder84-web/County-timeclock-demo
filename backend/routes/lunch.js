@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const {lockEmployeeMutation}=require('../lib/employee-mutation-lock');
 
 function positiveInt(value, label) {
   const parsed = Number(value);
@@ -301,6 +302,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
 
         client = await pool.connect();
         await client.query('BEGIN');
+        await lockEmployeeMutation(client,target.rows[0].employee_id);
         const locked = await client.query('SELECT * FROM forced_lunch_waiver_requests WHERE id=$1 FOR UPDATE', [requestId]);
         const request = locked.rows[0];
         if (!request || request.status !== 'pending') {
