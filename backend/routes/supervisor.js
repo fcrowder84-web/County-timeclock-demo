@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const {visibleRecurringConflictDays}=require('../lib/recurring-generation-conflicts');
 const { canEditPunch } = require('../lib/punch-edit-authority');
 const { summarizeTimecard } = require('../lib/timecard-summary');
@@ -287,6 +288,7 @@ function createSupervisorRouter({
 
         client = await pool.connect();
         await client.query('BEGIN');
+        await lockEmployeeMutation(client,target.rows[0].employee_id);
         const requestResult = await client.query(
           `SELECT * FROM time_change_requests WHERE id=$1 FOR UPDATE`,
           [requestId],
@@ -500,6 +502,7 @@ function createSupervisorRouter({
 
         client = await pool.connect();
         await client.query('BEGIN');
+        await lockEmployeeMutation(client,requestResult.rows[0].employee_id);
         const locked = await client.query(
           `SELECT * FROM time_change_requests WHERE id=$1 FOR UPDATE`,
           [requestId],
@@ -937,6 +940,7 @@ function createSupervisorRouter({
 
         client = await pool.connect();
         await client.query('BEGIN');
+        await lockEmployeeForRecord(client,'time_entries',timeEntryId);
         const existingResult = await client.query(
           `SELECT *, to_char(clock_in::date, 'YYYY-MM-DD') AS source_date_iso
              FROM time_entries WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`,
