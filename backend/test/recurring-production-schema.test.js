@@ -11,6 +11,7 @@ const {recurringConflictDays}=require('../lib/recurring-generation-conflicts');
 const {replaceDayPunchSequence}=require('../lib/punch-sequence');
 const {createQuickPunchRouter}=require('../routes/quick-punch');
 const {createLeaveRouter}=require('../routes/leave');
+const {createPayrollRouter}=require('../routes/payroll');
 
 async function main(){
   const url=new URL(process.env.RECURRING_TEST_DATABASE_URL||'');
@@ -57,8 +58,29 @@ async function main(){
     assert.equal((await processDay(app,2,'2026-11-18')).reason,'already_processed');
     const period={pay_period_start:'2026-11-16',pay_period_end:'2026-11-29'};
     assert.deepEqual(await recurringConflictDays(app,2,period),[]);
-    await owner.query(`INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id) VALUES(2,'2026-11-18','vacation',32,'approved',1)`);
+    // Review actual print/export handlers, not just the helper.
+    const noAuth=(_req,_res,next)=>next&&next();
+    const response=()=>({statusCode:200,body:null,status(n){this.statusCode=n;return this;},json(body){this.body=body;return this;}});
+    const getHandler=(router,verb,url)=>router.stack.find(x=>x.route?.path===url&&x.route.methods[verb]).route.stack.at(-1).handle;
+    const outputRouter=createPayrollRouter({pool:app,requireUser:noAuth,requireAnyPermission:()=>noAuth,audit:async()=>{},canAccessEmployee:async()=>true,getRequestedPayPeriod:async()=>period,recurringConflictCheck:recurringConflictDays});
+    const output=async url=>{const r=response();await getHandler(outputRouter,'get',url)({user:{id:1}},r);return r;};
+    for(const url of ['/payroll/export-current-period','/payroll/print-timecards']){
+      const result=await output(url);
+      assert.equal(result.statusCode,200,JSON.stringify(result.body));
+      assert(result.body.rows.some(r=>Number(r.employee_id)===2&&r.system_generated),'Generated provenance must reach payroll outputs');
+    }
+    const pending=await owner.query(`INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id) VALUES(2,'2026-11-18','vacation',32,'pending',1) RETURNING id`);
+    const leaveApprovalRouter=createLeaveRouter({pool:app,requireUser:noAuth,audit:async()=>{},canAccessEmployee:async()=>true,getRequestedPayPeriod:async()=>period,userHasAnyPermission:()=>true});
+    const approvalRes=response();
+    await getHandler(leaveApprovalRouter,'post','/leave/:id/review')({user:{id:1},params:{id:pending.rows[0].id},body:{status:'approved'}},approvalRes);
+    assert.equal(approvalRes.statusCode,200,JSON.stringify(approvalRes.body));
     assert.deepEqual(await recurringConflictDays(app,2,period),['2026-11-18']);
+    for(const url of ['/payroll/export-current-period','/payroll/print-timecards']){
+      const blocked=await output(url);
+      assert.equal(blocked.statusCode,409,JSON.stringify(blocked.body));
+      assert.deepEqual(blocked.body.recurring_conflicts,[{employee_id:2,dates:['2026-11-18']}]);
+      assert(!blocked.body.rows,'No conflicted totals may be exported');
+    }
     const client=await app.connect();
     try{
       await client.query('BEGIN');
@@ -69,6 +91,7 @@ async function main(){
     assert.equal((await processDay(app,2,'2026-11-18')).reason,'already_processed');
     assert.deepEqual(await recurringConflictDays(app,2,period),[]);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM time_entry_audit')).rows[0].count,2);
+    for(const url of ['/payroll/export-current-period','/payroll/print-timecards'])assert.equal((await output(url)).statusCode,200,'Corrected timecard should be available again');
     // Hold the actual generation transaction after it acquires employee 2's
     // row. Unrelated employee 3 must be able to use real clock routes.
     liveApp=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York'});
