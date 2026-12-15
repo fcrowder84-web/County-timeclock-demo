@@ -46,6 +46,18 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       return res.json({employees,revisions:visible,latest_revision_ids,today,generation_enabled:generationEnabled()});
     }catch(err){return fail(res,err);}
   });
+  router.get('/admin/recurring-schedules/:employeeId/review',...gate,async(req,res)=>{
+    try{
+      const id=employeeId(req.params.employeeId);
+      if(!await scope(req.user,id))return res.status(403).json({error:'Access denied'});
+      const result=await pool.query(`SELECT to_char(q.work_date,'YYYY-MM-DD') AS work_date,q.state,q.reason,q.first_attempt_at,q.last_attempt_at
+        FROM recurring_generation_reviews q
+        WHERE q.employee_id=$1 AND q.state IN ('review','blocked','retry','error')
+        AND NOT EXISTS(SELECT 1 FROM recurring_generation_days g WHERE g.employee_id=q.employee_id AND g.work_date=q.work_date)
+        ORDER BY q.work_date DESC`,[id]);
+      return res.json(result.rows);
+    }catch(err){return fail(res,err);}
+  });
   router.get('/admin/recurring-schedules/:employeeId/history',...gate,async(req,res)=>{
     try {
       const id=employeeId(req.params.employeeId);
