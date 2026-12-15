@@ -27,11 +27,23 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       const employees=[];
       for(const e of result.rows)if(await scope(req.user,e.id))employees.push(e);
       const ids=employees.map(e=>e.id);
-      const revisions=await pool.query(`SELECT DISTINCT ON (r.employee_id) ${projection}
+      const revisions=await pool.query(`SELECT ${projection}
         FROM recurring_schedule_revisions r WHERE r.employee_id=ANY($1::int[])
-        ORDER BY r.employee_id,r.id DESC`,[ids]);
+        ORDER BY r.employee_id,r.effective_date DESC,r.id DESC`,[ids]);
       const date=await pool.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date,'YYYY-MM-DD') AS today");
-      return res.json({employees,revisions:revisions.rows,today:date.rows[0].today,generation_enabled:generationEnabled()});
+      const today=date.rows[0].today;
+      const latest_revision_ids={};
+      const visible=[];
+      for(const id of ids){
+        const rows=revisions.rows.filter(r=>r.employee_id===id);
+        if(!rows.length)continue;
+        latest_revision_ids[id]=rows.reduce((a,b)=>BigInt(b.id)>BigInt(a.id)?b:a).id;
+        const effective=selectedRevision(rows,today);
+        if(effective)visible.push({...effective,timeline:'current'});
+        const futureDates=[...new Set(rows.filter(r=>r.effective_date>today).map(r=>r.effective_date))].sort();
+        for(const day of futureDates)visible.push({...selectedRevision(rows,day),timeline:'pending'});
+      }
+      return res.json({employees,revisions:visible,latest_revision_ids,today,generation_enabled:generationEnabled()});
     }catch(err){return fail(res,err);}
   });
   router.get('/admin/recurring-schedules/:employeeId/history',...gate,async(req,res)=>{
@@ -50,6 +62,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       if(!await scope(req.user,id))return res.status(403).json({error:'Access denied'});
       client=await pool.connect();
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      await client.query("SET LOCAL TIME ZONE 'America/New_York'");
       const emp=await client.query('SELECT id,department_id,active,is_active FROM employees WHERE id=$1',[id]);
       const employee=emp.rows[0];
       if(!employee)throw Object.assign(new Error('Employee not found'),{statusCode:404});
