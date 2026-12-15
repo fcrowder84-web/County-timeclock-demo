@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const {
   FLOATING_HOLIDAY_POLICY,
   getHolidayCalendar,
@@ -276,6 +277,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       }
 
       await client.query('BEGIN');
+      await lockEmployeeMutation(client,employeeId);
       const invalidatedApprovalIds=await invalidateApprovalsForDates(
         client,req.user,employeeId,dates,
       );
@@ -421,6 +423,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     const client=await pool.connect();
     try {
       await client.query('BEGIN');
+      await lockEmployeeForRecord(client,'leave_entries',req.params.id);
       const existing=await client.query(
         'SELECT * FROM leave_entries WHERE id=$1 FOR UPDATE',
         [req.params.id],
@@ -612,7 +615,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     const client=await pool.connect();
     try {
       await client.query('BEGIN');
-      const existing = await client.query(
+      await lockEmployeeForRecord(client,'leave_entries',req.params.id);
+      const existing=await client.query(
         'SELECT * FROM leave_entries WHERE id=$1 FOR UPDATE',
         [req.params.id],
       );
@@ -687,7 +691,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     const client=await pool.connect();
     try {
       await client.query('BEGIN');
-      const existing = await client.query(
+      await lockEmployeeForRecord(client,'leave_entries',req.params.id);
+      const existing=await client.query(
         'SELECT * FROM leave_entries WHERE id=$1 FOR UPDATE',
         [req.params.id],
       );
