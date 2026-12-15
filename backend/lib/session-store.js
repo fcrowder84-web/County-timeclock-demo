@@ -7,7 +7,7 @@ function createSessionStore({ttlMs}){
   function generateToken(){return crypto.randomBytes(32).toString('hex');}
   function create(employeeId,permissions,options={}){
     const token=generateToken();
-    sessions.set(token,{employee_id:employeeId,permissions:unique(permissions),app_admin_scope:options.app_admin_scope==='all'?'all':'own',auth_source:options.auth_source||'legacy',expires_at:Date.now()+ttlMs});
+    sessions.set(token,{employee_id:employeeId,permissions:unique(permissions),app_admin_scope:options.app_admin_scope==='all'?'all':'own',auth_source:options.auth_source||'legacy',reviewer_epoch:options.reviewer_epoch||null,expires_at:Date.now()+ttlMs});
     return token;
   }
   function get(token){return token?sessions.get(token)||null:null;}

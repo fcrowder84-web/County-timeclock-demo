@@ -18,6 +18,7 @@ const { formatDateOnly, resolvePayPeriod, shiftDate } = require("./lib/pay-perio
 const { summarizeTimecard } = require("./lib/timecard-summary");
 const { recordWeeklyCapChange, portalCapSnapshotIsFresh } = require("./lib/weekly-cap-history");
 const { createAuthRouter } = require("./routes/auth");
+const reviewerAuth = require('./lib/reviewer-auth');
 const { createQuickPunchRouter } = require("./routes/quick-punch");
 const { createEmployeeRouter } = require("./routes/employee");
 const { createSupervisorRouter } = require("./routes/supervisor");
@@ -156,9 +157,21 @@ async function requireUser(req,res,next) {
     // The bearer session identifies the employee; authorization comes from the
     // current employee record so Portal role/permission/scope reductions take
     // effect on the very next request instead of waiting for session expiry.
-    const authorization=currentAuthorizationForUser(
+    const reviewer=session.auth_source==='google_review';
+    const reviewerConfig=reviewerAuth.config();
+    if(reviewer && !reviewerAuth.reviewerAuthorization(user,reviewerConfig,session.reviewer_epoch)){
+      sessionStore.destroy(token);
+      return res.status(401).json({error:'Reviewer access is no longer valid'});
+    }
+    const authorization=reviewer
+      ? reviewerAuth.reviewerAuthorization(user,reviewerConfig,session.reviewer_epoch)
+      : currentAuthorizationForUser(
       user,session.permissions,session.app_admin_scope,
     );
+    if(!reviewer && Number(user.id)===Number(process.env.GOOGLE_REVIEW_EMPLOYEE_ID) && Number(user.id)>0){
+      sessionStore.destroy(token);
+      return res.status(401).json({error:'Reviewer account requires reviewer authentication'});
+    }
     if(String(user.auth_source||'').toLowerCase()==='portal'
       && !authorization.permissions.includes('access')
       && !authorization.permissions.includes('app_admin')){

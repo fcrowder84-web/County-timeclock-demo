@@ -109,6 +109,9 @@ function createMobilePairingStore({
   return {
     issue,
     redeem,
+    checkRateLimit,
+    recordFailure,
+    clearFailures: key => attempts.delete(String(key || 'unknown')),
     size: () => codes.size,
   };
 }
