@@ -187,20 +187,25 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
       if (!workDate) return res.status(400).json({ error: 'Valid work date is required' });
       if (!reason) return res.status(400).json({ error: 'Reason is required' });
       if (reason.length > 1000) return res.status(400).json({ error: 'Reason must be 1000 characters or less' });
-      try {
-        const setting = await effectiveLunchSetting(pool, req.user.id, workDate);
+      let client,committed=false;
+      try{
+        client=await pool.connect();
+        await client.query('BEGIN');
+        await lockEmployeeMutation(client,req.user.id);
+        const setting = await effectiveLunchSetting(client, req.user.id, workDate);
         if (!setting?.enabled) return res.status(409).json({ error: 'Forced lunch is not enabled for this date' });
-        const existingWaiver = await pool.query(
+        const existingWaiver = await client.query(
           `SELECT id FROM forced_lunch_waivers
             WHERE employee_id=$1 AND work_date=$2::date AND active=TRUE LIMIT 1`,
           [req.user.id, workDate],
         );
         if (existingWaiver.rows.length) return res.status(409).json({ error: 'Forced lunch has already been removed for this date' });
-        const inserted = await pool.query(
+        const inserted = await client.query(
           `INSERT INTO forced_lunch_waiver_requests(employee_id,work_date,reason,requested_by_employee_id)
            VALUES($1,$2::date,$3,$1) RETURNING id`,
           [req.user.id, workDate, reason],
         );
+        await client.query('COMMIT');committed=true;
         await audit(req.user.id, 'request_forced_lunch_waiver', 'forced_lunch_waiver_request', inserted.rows[0].id, {
           employee_id: req.user.id, work_date: workDate, reason,
         });
@@ -209,7 +214,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
         if (err.code === '23505') return res.status(409).json({ error: 'A lunch removal request is already pending for this date' });
         console.error(err);
         return res.status(500).json({ error: 'Lunch removal request failed' });
-      }
+      }finally{if(client){if(!committed)await client.query('ROLLBACK').catch(()=>{});client.release();}}
     },
   );
 
@@ -220,8 +225,12 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
     async (req,res)=>{
       const requestId=positiveInt(req.body?.request_id,'request');
       const reason=String(req.body?.reason||'').trim()||null;
+      let client,committed=false;
       try{
-        const result=await pool.query(
+        client=await pool.connect();
+        await client.query('BEGIN');
+        await lockEmployeeMutation(client,req.user.id);
+        const result=await client.query(
           `UPDATE forced_lunch_waiver_requests
               SET status='withdrawn',
                   archived_at=NOW(),
@@ -235,7 +244,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
           [req.user.id,reason,requestId],
         );
         if(!result.rows.length){
-          const exists=await pool.query(
+          const exists=await client.query(
             'SELECT employee_id,status FROM forced_lunch_waiver_requests WHERE id=$1',
             [requestId],
           );
@@ -243,6 +252,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
           if(Number(exists.rows[0].employee_id)!==Number(req.user.id)) return res.status(403).json({error:'Access denied'});
           return res.status(409).json({error:'Only a pending lunch waiver request can be withdrawn'});
         }
+        await client.query('COMMIT');committed=true;
         await audit(req.user.id,'withdraw_forced_lunch_waiver_request','forced_lunch_waiver_request',requestId,{
           employee_id:req.user.id,
           work_date:result.rows[0].work_date,
@@ -253,7 +263,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
         if(err.statusCode) return res.status(err.statusCode).json({error:err.message});
         console.error(err);
         return res.status(500).json({error:'Lunch waiver request withdrawal failed'});
-      }
+      }finally{if(client){if(!committed)await client.query('ROLLBACK').catch(()=>{});client.release();}}
     },
   );
 
