@@ -3,11 +3,17 @@ on:
   pull_request:
     paths:
       - 'backend/**'
+      - 'migrations/**'
+      - 'schema.sql'
       - '.github/workflows/recurring-schedules-integration.yml'
 permissions:
   contents: read
 jobs:
   postgres:
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [recurring-schedules-postgres.test.js, recurring-production-schema.test.js]
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -23,6 +29,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
+      TZ: America/New_York
       RECURRING_TEST_DATABASE_URL: postgresql://postgres:recurring-owner-test-only@127.0.0.1:5432/recurring_test
     defaults:
       run:
@@ -35,4 +42,4 @@ jobs:
           cache: npm
           cache-dependency-path: backend/package-lock.json
       - run: npm ci
-      - run: node test/recurring-schedules-postgres.test.js
+      - run: node test/${{ matrix.test }}
