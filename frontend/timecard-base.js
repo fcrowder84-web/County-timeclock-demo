@@ -148,7 +148,7 @@ function punchCells(day,entries){
       punches.push({label:isOld?"MISSING":"OPEN",entry:e,kind:"out",cls:isOld?"missing":"open"});
     }
   });
-  const cells=[];for(let i=0;i<4;i++){let items=[];if(i<3)items=punches[i]?[punches[i]]:[];else items=punches.slice(3);cells.push(`<td>${items.map(p=>`<span class="punch ${p.cls}" data-entry-id="${Number(p.entry.id)}" data-kind="${p.kind}"${p.entry.was_edited?' title="Edited punch — audit history available"':''}>${esc(p.label)}${p.entry.was_edited?' <small class="edited-tag">EDITED</small>':''}</span>`).join(" ")}</td>`)}return cells.join("")
+  const cells=[];for(let i=0;i<4;i++){let items=[];if(i<3)items=punches[i]?[punches[i]]:[];else items=punches.slice(3);cells.push(`<td>${items.map(p=>`<span class="punch ${p.cls}" data-entry-id="${Number(p.entry.id)}" data-kind="${p.kind}"${p.entry.was_edited?' title="Edited punch — audit history available"':''}>${esc(p.label)}${p.entry.was_edited?' <small class="edited-tag">EDITED</small>':''}${p.entry.system_generated?' <small class="edited-tag" title="Scheduled time, not an employee clock punch">SYSTEM GENERATED</small>':''}</span>`).join(" ")}</td>`)}return cells.join("")
 }
 function leaveMatchesColumn(entry,type){
   return type==="other"
