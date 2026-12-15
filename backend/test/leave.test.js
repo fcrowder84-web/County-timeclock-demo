@@ -58,6 +58,7 @@ async function submitHoliday({employeeId=7,type='holiday',start='2026-11-26',end
     async query(sql,args=[]){
       const q=String(sql).replace(/\s+/g,' ').trim();queries.push(q);
       if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};
+      if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:employeeId}]};
       if(q.includes('FROM leave_entries')&&q.includes("leave_type='holiday'")){
         const found=existing.find(row=>row.employee_id===args[0]&&args[1].includes(row.date)
           &&['pending','approved'].includes(row.status)&&row.type==='holiday');
@@ -108,6 +109,7 @@ async function submitHoliday({employeeId=7,type='holiday',start='2026-11-26',end
   const editClient={async query(sql){
     const q=String(sql).replace(/\s+/g,' ').trim();editQueries.push(q);
     if(['BEGIN','ROLLBACK'].includes(q))return {rows:[]};
+    if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM leave_entries'))return {rows:[{id:7}]};
     if(q==='SELECT * FROM leave_entries WHERE id=$1 FOR UPDATE')return {rows:[{id:1,employee_id:7,status:'approved'}]};
     if(q.includes("leave_type='holiday'")&&q.includes('id<>$3'))return {rows:[{id:2}]};
     throw new Error(`Unexpected edit query: ${q}`);
