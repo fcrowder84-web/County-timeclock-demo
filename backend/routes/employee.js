@@ -180,6 +180,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         `SELECT
            id,
            EXISTS (SELECT 1 FROM time_entry_audit tea WHERE tea.time_entry_id=time_entries.id) AS was_edited,
+           EXISTS (SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=time_entries.id) AS system_generated,
            clock_in,
            clock_out,
            pending_clock_in,
