@@ -9,6 +9,7 @@ const {Pool}=require('pg');
 const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
 const {persistCandidate,findGeneration}=require('../lib/recurring-generation-store');
 const {processDay}=require('../lib/recurring-generation-job');
+const {recurringConflictDays}=require('../lib/recurring-generation-conflicts');
 const {canManageTeamStructureScope}=require('../lib/team-scope');
 const {userHasPermission}=require('../lib/permissions');
 
@@ -155,7 +156,12 @@ async function main(){
     const jobRecord=await findGeneration(appPool,2,'2026-11-19');
     assert.equal(jobRecord.entry_ids.length,2);
     assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'already_processed');
+    const period={pay_period_start:'2026-11-16',pay_period_end:'2026-11-29'};
+    assert.deepEqual(await recurringConflictDays(appPool,2,period),[]);
+    await owner.query("INSERT INTO leave_entries(employee_id,leave_date,status,quarter_hours) VALUES(2,'2026-11-19','approved',32)");
+    assert.deepEqual(await recurringConflictDays(appPool,2,period),['2026-11-19']);
     await owner.query('UPDATE time_entries SET deleted_at=now() WHERE id=ANY($1::int[])',[jobRecord.entry_ids]);
+    assert.deepEqual(await recurringConflictDays(appPool,2,period),[]);
     assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'already_processed');
     assert.equal((await processDay(appPool,2,'2026-11-24')).reason,'full_day_approved_leave');
     assert.equal((await processDay(appPool,2,'2026-12-01')).reason,'timecard_locked');
