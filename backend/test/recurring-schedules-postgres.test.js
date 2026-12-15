@@ -8,7 +8,7 @@ const express=require('express');
 const {Pool}=require('pg');
 const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
 const {persistCandidate,findGeneration}=require('../lib/recurring-generation-store');
-const {processDay,recordReview}=require('../lib/recurring-generation-job');
+const {processDay,recordReview,runRecurringGeneration}=require('../lib/recurring-generation-job');
 const {recurringConflictDays}=require('../lib/recurring-generation-conflicts');
 const {replaceDayPunchSequence}=require('../lib/punch-sequence');
 const {canManageTeamStructureScope}=require('../lib/team-scope');
@@ -199,6 +199,28 @@ async function main(){
     assert.equal((await call('/2/review','regular')).status,403);
     await recordReview(appPool,2,'2026-11-18','review','outside_automatic_recovery_window');
     assert(!(await call('/2/review')).data.some(r=>r.work_date==='2026-11-18'),'Suppressed dates must not remain unresolved');
+    // Exercise the real discovery SQL, not just a mocked job runner.
+    // The fixture's effective dates predate the 31-day window on current CI.
+    const discovered=[];
+    const batch=await runRecurringGeneration(appPool,{
+      enabled:true,log:{warn(){},info(){},error(){}},
+      process:async(_db,id,day)=>{discovered.push([id,day]);return {state:'review',reason:'synthetic_discovery_only'};}
+    });
+    assert.equal(batch.errors,0);
+    assert(batch.processed>0);
+    assert(!(await call('/2/review')).data.some(r=>r.work_date==='2026-11-18'));
+    const queued=await call('/2/review');
+    assert(queued.data.some(r=>r.reason==='outside_automatic_recovery_window'));
+    // Save future changes out of effective-date order and ensure both appear.
+    const laterDate=new Date(future);laterDate.setUTCDate(laterDate.getUTCDate()+3);
+    const later=await call('/3','global',{...payload,expected_revision_id:removed.data.id,effective_date:laterDate.toISOString().slice(0,10)});
+    assert.equal(later.status,201);
+    const earlier=await call('/3','global',{...payload,expected_revision_id:later.data.id,state:'suspended'});
+    assert.equal(earlier.status,201);
+    const timeline=await call();
+    assert.equal(timeline.data.latest_revision_ids[3],earlier.data.id);
+    const pending=timeline.data.revisions.filter(r=>r.employee_id===3&&r.timeline==='pending');
+    assert.deepEqual(pending.map(r=>r.id),[earlier.data.id,later.data.id]);
     console.log('Recurring schedules PostgreSQL integration tests: PASS');
   }finally{if(server)await new Promise(resolve=>server.close(resolve));if(appPool)await appPool.end();await owner.end();}
 }
