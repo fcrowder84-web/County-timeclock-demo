@@ -35,7 +35,7 @@ function edit(){
  $('effective').min=tomorrow();$('effective').value=r&&r.effective_date>today?r.effective_date:tomorrow();
  $('endDate').value=r?.end_date&&r.end_date>today?r.end_date:'';
  for(const el of $('days').querySelectorAll('input'))el.checked=(r?.days||[1,2,3,4,5]).includes(Number(el.value));
- $('historyPanel').hidden=true;preview();buttons();
+ $('historyPanel').hidden=true;$('generationResults').replaceChildren();preview();buttons();
 }
 function describe(r){return r.state+' · '+r.effective_date+(r.end_date?' to '+r.end_date:'')+' · '+r.days.map(d=>names[d-1]).join(', ')+' · '+r.clock_in+'–'+r.clock_out+' · lunch '+r.lunch_minutes+' min';}
 async function load(select){
@@ -52,6 +52,7 @@ async function load(select){
   li.append(b);$('scheduleList').append(li);
  }
  if(!revisions.length)$('scheduleList').textContent='No schedules configured.';
+ const last=new Date(today+'T00:00:00Z');last.setUTCDate(last.getUTCDate()-1);$('previewEnd').value=last.toISOString().slice(0,10);last.setUTCDate(last.getUTCDate()-13);$('previewStart').value=last.toISOString().slice(0,10);
  $('management').hidden=false;edit();
 }
 async function save(state){
@@ -78,5 +79,26 @@ $('showHistory').onclick=async()=>{try{
  for(const r of rows){const li=document.createElement('li');li.textContent=describe(r)+' · saved '+new Date(r.created_at).toLocaleString()+' · actor #'+r.actor_employee_id;$('history').append(li);}
  $('historyPanel').hidden=false;
 }catch(e){status(e.message,true);}};
+const reasonLabels={
+ no_active_schedule:'No active schedule',not_scheduled:'Not a scheduled workday',inactive_employee:'Employee inactive',
+ day_not_complete:'Day has not ended',timecard_locked:'Timecard signed, approved or finalized',
+ existing_or_voided_entry:'Existing or previously voided entry',pending_request:'Pending correction or lunch request',
+ pending_leave:'Pending leave',county_holiday_calendar_missing:'County holiday calendar not configured for year',
+ county_holiday:'County holiday',full_day_approved_leave:'Full-day approved leave',partial_day_approved_leave:'Partial-day leave: review required',
+ rounding_or_forced_lunch_conflict:'Rounding or forced lunch conflict',daylight_saving_transition:'Daylight saving transition: review required',
+ ready_for_review:'Candidate only — no records written'
+};
+$('previewGeneration').onclick=async()=>{
+ const employee=$('employee').value,start=$('previewStart').value,end=$('previewEnd').value;
+ if(!employee||!start||!end)return status('Select an employee and dates.',true);
+ $('previewGeneration').disabled=true;
+ try{
+  const d=await api('/'+encodeURIComponent(employee)+'/preview?'+new URLSearchParams({start,end}));
+  if($('employee').value!==employee)return;
+  $('generationResults').replaceChildren();
+  for(const row of d.days){const li=document.createElement('li');li.textContent=row.work_date+' · '+row.state+' · '+(reasonLabels[row.reason]||row.reason)+(row.calculated_work_minutes!=null?' · '+(row.calculated_work_minutes/60).toFixed(2)+' calculated hours':'');$('generationResults').append(li);}
+ }catch(e){status(e.message,true);}
+ finally{$('previewGeneration').disabled=false;}
+};
 load().catch(e=>status(e.message,true));
 })();
