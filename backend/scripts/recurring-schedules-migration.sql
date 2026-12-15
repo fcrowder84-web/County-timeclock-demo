@@ -38,4 +38,15 @@ CREATE TABLE recurring_generation_entries (
 );
 GRANT SELECT, INSERT ON recurring_generation_days, recurring_generation_entries TO timeclock_app;
 GRANT USAGE, SELECT ON SEQUENCE recurring_generation_days_id_seq TO timeclock_app;
+-- Operational review queue (not a replacement for immutable generation history).
+CREATE TABLE recurring_generation_reviews (
+  employee_id integer NOT NULL REFERENCES employees(id),
+  work_date date NOT NULL,
+  state text NOT NULL CHECK (state IN ('review','blocked','retry','error','skipped','generated')),
+  reason text NOT NULL,
+  first_attempt_at timestamptz NOT NULL DEFAULT now(),
+  last_attempt_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(employee_id,work_date)
+);
+GRANT SELECT, INSERT, UPDATE ON recurring_generation_reviews TO timeclock_app;
 COMMIT;
