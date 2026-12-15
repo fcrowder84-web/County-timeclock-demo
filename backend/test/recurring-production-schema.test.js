@@ -37,6 +37,7 @@ async function main(){
       GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO timeclock_app;
       INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source)
       VALUES (2,'2026-11-16',40,'synthetic-test') ON CONFLICT(employee_id,effective_date) DO UPDATE SET weekly_hours_cap=40;`);
+    await owner.query(read('backend/scripts/recurring-production-preflight.sql'));
     await owner.query(read('backend/scripts/recurring-schedules-migration.sql'));
     await owner.query(`INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,days,clock_in,clock_out,lunch_minutes)
       VALUES(2,1,'active','2026-11-16',ARRAY[1,2,3,4,5]::smallint[],'08:00','17:00',60);
