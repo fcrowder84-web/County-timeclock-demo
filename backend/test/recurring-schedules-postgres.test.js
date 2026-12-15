@@ -8,7 +8,7 @@ const express=require('express');
 const {Pool}=require('pg');
 const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
 const {persistCandidate,findGeneration}=require('../lib/recurring-generation-store');
-const {processDay}=require('../lib/recurring-generation-job');
+const {processDay,recordReview}=require('../lib/recurring-generation-job');
 const {recurringConflictDays}=require('../lib/recurring-generation-conflicts');
 const {replaceDayPunchSequence}=require('../lib/punch-sequence');
 const {canManageTeamStructureScope}=require('../lib/team-scope');
@@ -190,6 +190,15 @@ async function main(){
     assert.equal((await findGeneration(appPool,2,'2026-11-18')).entry_ids.length,0);
     assert.equal((await owner.query("SELECT count(*)::int AS n FROM timeclock_audit_log WHERE action='recurring_generation_suppressed'")).rows[0].n,1);
     assert.equal((await call('/2/preview?start=2026-11-18&end=2026-11-18')).data.days[0].reason,'intentionally_suppressed');
+    await recordReview(appPool,2,'2026-11-17','blocked','pending_leave');
+    await recordReview(appPool,2,'2026-11-17','review','outside_automatic_recovery_window');
+    const queue=await call('/2/review');
+    assert.equal(queue.status,200);
+    assert.equal(queue.data[0].work_date,'2026-11-17');
+    assert.equal(queue.data[0].reason,'outside_automatic_recovery_window');
+    assert.equal((await call('/2/review','regular')).status,403);
+    await recordReview(appPool,2,'2026-11-18','review','outside_automatic_recovery_window');
+    assert(!(await call('/2/review')).data.some(r=>r.work_date==='2026-11-18'),'Suppressed dates must not remain unresolved');
     console.log('Recurring schedules PostgreSQL integration tests: PASS');
   }finally{if(server)await new Promise(resolve=>server.close(resolve));if(appPool)await appPool.end();await owner.end();}
 }
