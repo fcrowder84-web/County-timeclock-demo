@@ -10,6 +10,7 @@ const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
 const {persistCandidate,findGeneration}=require('../lib/recurring-generation-store');
 const {processDay}=require('../lib/recurring-generation-job');
 const {recurringConflictDays}=require('../lib/recurring-generation-conflicts');
+const {replaceDayPunchSequence}=require('../lib/punch-sequence');
 const {canManageTeamStructureScope}=require('../lib/team-scope');
 const {userHasPermission}=require('../lib/permissions');
 
@@ -27,7 +28,8 @@ async function main(){
       ALTER TABLE employees ADD COLUMN weekly_hours_cap numeric;
       CREATE TABLE timeclock_audit_log(id serial PRIMARY KEY,actor_employee_id integer,action text,target_type text,target_id text,details jsonb);
       CREATE TABLE pay_period_approvals(employee_id integer,pay_period_start date,pay_period_end date,status text,employee_signed_at timestamptz,supervisor_approved_at timestamptz,payroll_finalized_at timestamptz);
-      CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamptz,clock_out timestamptz,deleted_at timestamptz,notes text,status text);
+      CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamptz,clock_out timestamptz,deleted_at timestamptz,notes text,status text,deleted_by_employee_id integer,deletion_reason text);
+      CREATE TABLE time_entry_audit(time_entry_id integer,changed_by_employee_id integer,old_clock_in timestamptz,old_clock_out timestamptz,new_clock_in timestamptz,new_clock_out timestamptz,reason text);
       CREATE TABLE leave_entries(employee_id integer,leave_date date,status text,quarter_hours integer,leave_type text DEFAULT 'vacation');
       CREATE TABLE time_change_requests(employee_id integer,time_entry_id integer,status text,requested_clock_in timestamptz,requested_clock_out timestamptz);
       CREATE TABLE forced_lunch_waiver_requests(employee_id integer,work_date date,status text);
@@ -42,7 +44,7 @@ async function main(){
       GRANT USAGE ON SCHEMA public TO timeclock_app;
       GRANT SELECT ON ALL TABLES IN SCHEMA public TO timeclock_app;
       GRANT SELECT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings TO timeclock_app;
-      GRANT INSERT ON timeclock_audit_log,time_entries TO timeclock_app;
+      GRANT INSERT ON timeclock_audit_log,time_entries,time_entry_audit TO timeclock_app;
       GRANT USAGE,SELECT ON SEQUENCE time_entries_id_seq TO timeclock_app;
       GRANT USAGE,SELECT ON SEQUENCE timeclock_audit_log_id_seq TO timeclock_app;
     `);
@@ -160,7 +162,14 @@ async function main(){
     assert.deepEqual(await recurringConflictDays(appPool,2,period),[]);
     await owner.query("INSERT INTO leave_entries(employee_id,leave_date,status,quarter_hours) VALUES(2,'2026-11-19','approved',32)");
     assert.deepEqual(await recurringConflictDays(appPool,2,period),['2026-11-19']);
-    await owner.query('UPDATE time_entries SET deleted_at=now() WHERE id=ANY($1::int[])',[jobRecord.entry_ids]);
+    const correction=await appPool.connect();
+    try {
+      await correction.query('BEGIN');
+      const edited=await replaceDayPunchSequence({client:correction,employeeId:2,workDate:'2026-11-19',punches:[],actorEmployeeId:1,reason:'Remove scheduled day after approved leave'});
+      assert.equal(edited.punch_count,0);
+      await correction.query('COMMIT');
+    }catch(e){await correction.query('ROLLBACK');throw e;}finally{correction.release();}
+    assert.equal((await owner.query("SELECT count(*)::int AS n FROM time_entry_audit WHERE reason='Remove scheduled day after approved leave'")).rows[0].n,2);
     assert.deepEqual(await recurringConflictDays(appPool,2,period),[]);
     assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'already_processed');
     assert.equal((await processDay(appPool,2,'2026-11-24')).reason,'full_day_approved_leave');
