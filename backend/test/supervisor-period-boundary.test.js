@@ -15,6 +15,7 @@ async function edit(newClockIn,{newClockOut=`${newClockIn.slice(0,10)} 13:00:00`
       queries.push({q,args});
       if(q==='COMMIT'&&dbConflict){const error=new Error('overlap');error.code='23P01';throw error;}
       if(['BEGIN','ROLLBACK','COMMIT'].includes(q)) return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
       if(q.includes('FROM time_entries WHERE id=$1')) return {rows:[{
         id:5,employee_id:10,source_date_iso:'2026-09-20',
         clock_in:new Date('2026-09-20T06:00:00-04:00'),clock_out:new Date('2026-09-20T07:00:00-04:00'),
