@@ -1,5 +1,6 @@
 'use strict';
 
+const {lockEmployeeMutation}=require('./employee-mutation-lock');
 const { insertPunchIntoSequence } = require('./punch-sequence');
 const {
   requireReopenForFinalized,
@@ -34,6 +35,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await lockEmployeeMutation(client,target.employee_id);
       const lockedResult = await client.query(`SELECT * FROM time_change_requests WHERE id=$1 FOR UPDATE`, [requestId]);
       const request = lockedResult.rows[0] || null;
       if (!request) {
