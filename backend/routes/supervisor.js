@@ -1,7 +1,7 @@
 'use strict';
 
 const express = require('express');
-const {recurringConflictDays}=require('../lib/recurring-generation-conflicts');
+const {visibleRecurringConflictDays}=require('../lib/recurring-generation-conflicts');
 const { canEditPunch } = require('../lib/punch-edit-authority');
 const { summarizeTimecard } = require('../lib/timecard-summary');
 const { fetchWeeklyCapHistory } = require('../lib/weekly-cap-history');
@@ -694,7 +694,7 @@ function createSupervisorRouter({
           pay_period_start: period.pay_period_start,
           pay_period_end: period.pay_period_end,
           entries: entriesResult.rows,
-          recurring_conflict_dates: await recurringConflictDays(pool,employeeId,period),
+          recurring_conflict_dates: await visibleRecurringConflictDays(pool,employeeId,period,entriesResult.rows,leaveResult.rows),
           timecard_summary: summarizeTimecard({
             entries: entriesResult.rows,
             leaveEntries: leaveResult.rows,
