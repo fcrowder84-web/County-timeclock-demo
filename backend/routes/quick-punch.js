@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const { canEditPunch, hasPayrollOverride } = require('../lib/punch-edit-authority');
 const { recordPunchMetadata, punchLocationGate } = require('../lib/punch-metadata');
 const { userHasPermission } = require('../lib/permissions');
@@ -260,6 +261,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
     try {
       client = await pool.connect();
       await client.query('BEGIN');
+      await lockEmployeeForRecord(client,'time_entries',entryId);
       const entryResult = await client.query(
         `SELECT * FROM time_entries WHERE id=$1 AND deleted_at IS NULL LIMIT 1 FOR UPDATE`,
         [entryId],
@@ -503,6 +505,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
   });
 
   router.post('/clock-out', requireUser, canPunch, async (req, res) => {
+    let client=null;
     try {
       const lock = await currentTimecardLock(req.user.id);
       if (lock.locked) {
@@ -539,22 +542,32 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       const locationGate = await requirePunchLocation(req, res, 'clock_out');
       if (!locationGate) return;
 
-      const result = await pool.query(
+      client=await pool.connect();
+      await client.query('BEGIN');
+      await lockEmployeeMutation(client,req.user.id);
+      const finalLock=await currentTimecardLock(req.user.id,client);
+      if(finalLock.locked){await client.query('ROLLBACK');return res.status(409).json({error:'This timecard has been signed and is locked.',code:'TIMECARD_LOCKED'});}
+      const finalCooldown=await punchCooldown(req.user.id,client);
+      if(finalCooldown.active){await client.query('ROLLBACK');return cooldownResponse(res,finalCooldown);}
+      const result = await client.query(
         `UPDATE time_entries SET clock_out=NOW(),status='closed'
           WHERE id=$1 AND employee_id=$2 AND deleted_at IS NULL
             AND clock_out IS NULL AND pending_clock_out IS NULL
             AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date RETURNING *`,
         [openEntry.id, req.user.id],
       );
-      if (!result.rows.length) return res.status(400).json({ error: 'You are not currently clocked in' });
+      if (!result.rows.length){await client.query('ROLLBACK');return res.status(400).json({ error: 'You are not currently clocked in' });}
+      await client.query('COMMIT');
+      client.release();client=null;
       const metadata = await captureMetadata(req, result.rows[0].id, 'clock_out');
       await audit(req.user.id, 'clock_out', 'time_entry', result.rows[0].id, metadata);
       return res.json({ message: `${req.user.first_name} clocked out successfully`, entry: result.rows[0], metadata_recorded: Boolean(metadata) });
     } catch (err) {
+      if(client)await client.query('ROLLBACK').catch(()=>{});
       if (err.code === '23P01') return res.status(409).json({ error: 'This punch would overlap another time entry.' });
       console.error(err);
       return res.status(500).json({ error: 'Clock-out error' });
-    }
+    }finally{if(client)client.release();}
   });
 
   return router;
