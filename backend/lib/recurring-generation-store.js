@@ -20,7 +20,7 @@ async function persistCandidate(client,{employeeId,plan}){
   const id=reserved.rows[0].id,entryIds=[];
   for(const interval of plan.intervals){
     const inserted=await client.query(`INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status)
-      VALUES ($1,$2::timestamptz,$3::timestamptz,$4,'closed') RETURNING id::text AS id`,
+      VALUES ($1,$2::timestamptz AT TIME ZONE 'America/New_York',$3::timestamptz AT TIME ZONE 'America/New_York',$4,'closed') RETURNING id::text AS id`,
       [employeeId,interval.clock_in,interval.clock_out,'SYSTEM-GENERATED SCHEDULED TIME; revision '+plan.revision_id+'; work date '+plan.work_date]);
     entryIds.push(inserted.rows[0].id);
     await client.query('INSERT INTO recurring_generation_entries(generation_id,time_entry_id) VALUES($1,$2)',[id,inserted.rows[0].id]);
