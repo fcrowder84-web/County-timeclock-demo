@@ -17,14 +17,8 @@ async function processDay(pool,employeeId,day){
     await client.query("SET LOCAL TIME ZONE 'America/New_York'");
     await client.query("SET LOCAL lock_timeout='500ms'");
     await client.query("SET LOCAL statement_timeout='5s'");
-    // Many existing writers take employee locks, but some old paths lock only
-    // entries/approvals. During the short final recheck, refuse to proceed if
-    // any relevant table is being mutated or row-locked by another transaction.
-    // Plain read-only payroll queries are not blocked by EXCLUSIVE mode.
-    await client.query(`LOCK TABLE employees, pay_period_approvals, time_entries,
-      leave_entries, time_change_requests, forced_lunch_setting_history,
-      forced_lunch_waiver_requests, forced_lunch_waivers, weekly_hours_cap_history,
-      weekly_cap_extra_hours, settings IN EXCLUSIVE MODE NOWAIT`);
+    // All payroll mutation routes lock the employee first. Never take
+    // countywide table locks. Skip immediately when this employee is busy.
     const employee=(await client.query('SELECT id,active,is_active FROM employees WHERE id=$1 FOR UPDATE NOWAIT',[employeeId])).rows[0];
     if(!employee){await client.query('ROLLBACK');return {state:'skipped',reason:'employee_missing'};}
     const asOf=(await client.query('SELECT clock_timestamp() AS as_of')).rows[0].as_of;
