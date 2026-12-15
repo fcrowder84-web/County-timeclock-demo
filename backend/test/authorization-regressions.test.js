@@ -81,6 +81,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql){
         const q=compact(sql);
         if(q==='BEGIN'||q==='ROLLBACK') return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM leave_entries'))return {rows:[{id:8}]};
         if(q.includes('FROM employees WHERE id=$1 FOR UPDATE')) return {rows:[{id:8}]};
         if(q.includes('FROM pay_period_approvals')) return {rows:[{
           id:10,employee_id:8,status:'payroll_finalized',
@@ -118,6 +119,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql){
         const q=compact(sql);
         if(q==='BEGIN'||q==='ROLLBACK') return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM leave_entries'))return {rows:[{id:8}]};
         if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE')) return {rows:[{id:8}]};
         if(q.includes('FROM pay_period_approvals')) return {rows:[{
           id:11,employee_id:8,status:'payroll_finalized',
@@ -152,6 +154,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql){
         const q=compact(sql);
         if(q==='BEGIN'||q==='ROLLBACK') return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM leave_entries'))return {rows:[{id:8}]};
         if(q.startsWith('SELECT * FROM leave_entries')) return {rows:[{
           id:5,employee_id:8,leave_date:'2026-09-15',status:'pending',
         }]};
@@ -192,6 +195,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql){
         const q=compact(sql);
         if(q==='BEGIN'||q==='ROLLBACK') return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM leave_entries'))return {rows:[{id:8}]};
         if(q.startsWith('SELECT * FROM leave_entries')) return {rows:[{
           id:6,employee_id:8,leave_date:'2026-09-15',status:'approved',
         }]};
