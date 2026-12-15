@@ -13,6 +13,7 @@ async function processDay(pool,employeeId,day){
   const client=await pool.connect();
   try{
     await client.query('BEGIN');
+    await client.query("SET LOCAL TIME ZONE 'America/New_York'");
     await client.query("SET LOCAL lock_timeout='500ms'");
     await client.query("SET LOCAL statement_timeout='5s'");
     // Many existing writers take employee locks, but some old paths lock only
