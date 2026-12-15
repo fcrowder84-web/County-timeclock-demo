@@ -7,7 +7,7 @@ const projection="r.id::text AS id,r.employee_id,r.actor_employee_id,r.state,to_
 async function loadDayPlan(client,employee,day,asOf){
   const id=employee.id,args=[id,day];
   const prior=await findGeneration(client,id,day);
-  if(prior)return {work_date:day,revision_id:prior.revision_id,state:'blocked',reason:'already_processed'};
+  if(prior)return {work_date:day,revision_id:prior.revision_id,state:'blocked',reason:prior.disposition==='suppressed'?'intentionally_suppressed':'already_processed'};
   const revisions=(await client.query(`SELECT ${projection} FROM recurring_schedule_revisions r WHERE r.employee_id=$1 AND r.effective_date<=$2::date ORDER BY r.id DESC`,args)).rows;
   const approvals=(await client.query(`SELECT status,employee_signed_at,supervisor_approved_at,payroll_finalized_at FROM pay_period_approvals WHERE employee_id=$1 AND $2::date BETWEEN pay_period_start AND pay_period_end`,args)).rows;
   const entries=(await client.query(`SELECT id FROM time_entries WHERE employee_id=$1 AND clock_in<($2::date+INTERVAL '1 day')
