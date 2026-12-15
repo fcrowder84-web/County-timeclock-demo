@@ -81,7 +81,7 @@ async function runRecurringGeneration(pool,{enabled=generationEnabled(),process=
     AND EXTRACT(ISODOW FROM d.day)::smallint=ANY(r.days)
     AND NOT EXISTS (SELECT 1 FROM recurring_generation_days g WHERE g.employee_id=e.id AND g.work_date=d.day::date)
     AND (d.day::date>=b.today-$1::int OR q.employee_id IS NULL)
-  ORDER BY outside_window,q.last_attempt_at NULLS FIRST,d.day,e.id
+  ORDER BY q.last_attempt_at NULLS FIRST,outside_window,d.day,e.id
   LIMIT $2`,[LOOKBACK_DAYS,MAX_DAYS_PER_RUN]);
   const counts={enabled:true,processed:0,generated:0,review:0,blocked:0,skipped:0,retry:0,errors:0};
   for(const row of rows){
