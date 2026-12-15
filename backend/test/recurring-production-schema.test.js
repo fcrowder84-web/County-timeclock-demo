@@ -43,7 +43,8 @@ async function main(){
       VALUES(2,1,'active','2026-11-16',ARRAY[1,2,3,4,5]::smallint[],'08:00','17:00',60);
       INSERT INTO forced_lunch_setting_history(employee_id,effective_date,enabled,minutes) VALUES(2,'2026-11-16',true,60);`);
     const appUrl=new URL(url);appUrl.username='timeclock_app';appUrl.password='recurring-test-only';
-    app=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York'});
+    // Deliberately misconfigure the client session; generation must establish county time.
+    app=new Pool({connectionString:appUrl.toString(),options:'-c timezone=UTC'});
     const first=await processDay(app,2,'2026-11-18');
     assert.equal(first.state,'generated',JSON.stringify(first));
     const punches=await owner.query(`SELECT to_char(clock_in,'HH24:MI') AS ci,to_char(clock_out,'HH24:MI') AS co FROM time_entries WHERE employee_id=2 AND deleted_at IS NULL ORDER BY clock_in`);
