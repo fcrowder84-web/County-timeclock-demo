@@ -40,6 +40,7 @@ function edit(){
 function describe(r){return r.state+' · '+r.effective_date+(r.end_date?' to '+r.end_date:'')+' · '+r.days.map(d=>names[d-1]).join(', ')+' · '+r.clock_in+'–'+r.clock_out+' · lunch '+r.lunch_minutes+' min';}
 async function load(select){
  const d=await api('');employees=d.employees;revisions=d.revisions;today=d.today;
+ $('generationStatus').textContent=d.generation_enabled?'Automatic daily generation is enabled.':'Automatic generation is disabled; previews and schedule management only.';
  $('employee').replaceChildren();
  for(const e of employees){const opt=document.createElement('option');opt.value=e.id;opt.textContent=e.last_name+', '+e.first_name+(e.active&&e.is_active!==false?'':' (inactive)');$('employee').append(opt);}
  if(select&&employees.some(e=>String(e.id)===String(select)))$('employee').value=select;
