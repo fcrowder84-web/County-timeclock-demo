@@ -13,7 +13,9 @@ COPY payroll.html /usr/share/nginx/html/payroll.html
 COPY payroll-timecards.html /usr/share/nginx/html/payroll-timecards.html
 COPY leave.html /usr/share/nginx/html/leave.html
 COPY logs.html /usr/share/nginx/html/logs.html
-COPY settings.html /usr/share/nginx/html/settings.html
+COPY --chmod=0644 settings.html /usr/share/nginx/html/settings.html
+COPY --chmod=0644 recurring-timecards.html /usr/share/nginx/html/recurring-timecards.html
+COPY --chmod=0644 recurring-schedules.js /usr/share/nginx/html/recurring-schedules.js
 COPY timecard-summary-ui.js /usr/share/nginx/html/timecard-summary-ui.js
 COPY timecard.html /usr/share/nginx/html/timecard.html
 COPY timecard.css /usr/share/nginx/html/timecard.css
