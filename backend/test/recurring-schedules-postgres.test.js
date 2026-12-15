@@ -31,7 +31,7 @@ async function main(){
       CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamptz,clock_out timestamptz,deleted_at timestamptz,notes text,status text,deleted_by_employee_id integer,deletion_reason text);
       CREATE TABLE time_entry_audit(time_entry_id integer,changed_by_employee_id integer,old_clock_in timestamptz,old_clock_out timestamptz,new_clock_in timestamptz,new_clock_out timestamptz,reason text);
       CREATE TABLE leave_entries(employee_id integer,leave_date date,status text,quarter_hours integer,leave_type text DEFAULT 'vacation');
-      CREATE TABLE time_change_requests(employee_id integer,time_entry_id integer,status text,requested_clock_in timestamptz,requested_clock_out timestamptz);
+      CREATE TABLE time_change_requests(id serial PRIMARY KEY,employee_id integer,time_entry_id integer,status text,requested_clock_in timestamptz,requested_clock_out timestamptz);
       CREATE TABLE forced_lunch_waiver_requests(employee_id integer,work_date date,status text);
       CREATE TABLE forced_lunch_setting_history(employee_id integer,effective_date date,enabled boolean,minutes integer);
       CREATE TABLE forced_lunch_waivers(employee_id integer,work_date date,active boolean);
