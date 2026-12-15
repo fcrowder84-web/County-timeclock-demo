@@ -3,6 +3,7 @@ const express = require('express');
 const {validateSchedule} = require('../lib/recurring-schedules');
 const {enumerateDays} = require('../lib/recurring-generation-plan');
 const {projection,loadDayPlan} = require('../lib/recurring-generation-context');
+const {generationEnabled} = require('../lib/recurring-generation-job');
 
 function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,canAccessEmployee}) {
   const router=express.Router();
@@ -30,7 +31,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
         FROM recurring_schedule_revisions r WHERE r.employee_id=ANY($1::int[])
         ORDER BY r.employee_id,r.id DESC`,[ids]);
       const date=await pool.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date,'YYYY-MM-DD') AS today");
-      return res.json({employees,revisions:revisions.rows,today:date.rows[0].today,generation_enabled:false});
+      return res.json({employees,revisions:revisions.rows,today:date.rows[0].today,generation_enabled:generationEnabled()});
     }catch(err){return fail(res,err);}
   });
   router.get('/admin/recurring-schedules/:employeeId/history',...gate,async(req,res)=>{
@@ -57,7 +58,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       const plan=[];
       for(const day of dates)plan.push(await loadDayPlan(client,employee,day,asOf));
       await client.query('COMMIT');
-      return res.json({employee_id:id,read_only:true,generation_enabled:false,days:plan});
+      return res.json({employee_id:id,read_only:true,generation_enabled:generationEnabled(),days:plan});
     }catch(err){if(client)await client.query('ROLLBACK').catch(()=>{});return fail(res,err);}
     finally{if(client)client.release();}
   });
