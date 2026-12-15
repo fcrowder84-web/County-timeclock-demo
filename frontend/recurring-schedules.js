@@ -36,7 +36,7 @@ function edit(revisionId=null){
  $('effective').min=tomorrow();$('effective').value=r&&r.effective_date>today?r.effective_date:tomorrow();
  $('endDate').value=r?.end_date&&r.end_date>today?r.end_date:'';
  for(const el of $('days').querySelectorAll('input'))el.checked=(r?.days||[1,2,3,4,5]).includes(Number(el.value));
- $('historyPanel').hidden=true;$('generationResults').replaceChildren();preview();buttons();
+ $('historyPanel').hidden=true;$('generationResults').replaceChildren();$('reviewQueue').replaceChildren();preview();buttons();
 }
 function describe(r){return r.state+' · '+r.effective_date+(r.end_date?' to '+r.end_date:'')+' · '+r.days.map(d=>names[d-1]).join(', ')+' · '+r.clock_in+'–'+r.clock_out+' · lunch '+r.lunch_minutes+' min';}
 async function load(select){
@@ -90,7 +90,7 @@ const reasonLabels={
  pending_leave:'Pending leave',county_holiday_calendar_missing:'County holiday calendar not configured for year',
  county_holiday:'County holiday',full_day_approved_leave:'Full-day approved leave',partial_day_approved_leave:'Partial-day leave: review required',
  rounding_or_forced_lunch_conflict:'Rounding or forced lunch conflict',daylight_saving_transition:'Daylight saving transition: review required',
- ready_for_review:'Candidate only — no records written'
+ outside_automatic_recovery_window:'Outside automatic recovery window — manual review',generation_failed:'Generation failed — inspect server log',ready_for_review:'Candidate only — no records written'
 };
 $('previewGeneration').onclick=async()=>{
  const employee=$('employee').value,start=$('previewStart').value,end=$('previewEnd').value;
@@ -113,6 +113,17 @@ $('skipDay').onclick=async()=>{
   await api('/'+encodeURIComponent(id)+'/suppress',{method:'POST',body:JSON.stringify({work_date:day,reason})});
   $('skipReason').value='';$('generationResults').replaceChildren();status('Date skipped. No punches changed.');
  }catch(e){status(e.message,true);}finally{$('skipDay').disabled=false;}
+};
+$('loadReview').onclick=async()=>{
+ const id=$('employee').value;
+ if(!id)return;
+ try{
+  const rows=await api('/'+encodeURIComponent(id)+'/review');
+  if($('employee').value!==id)return;
+  $('reviewQueue').replaceChildren();
+  for(const row of rows){const li=document.createElement('li');li.textContent=row.work_date+' · '+row.state+' · '+(reasonLabels[row.reason]||row.reason);$('reviewQueue').append(li);}
+  if(!rows.length)$('reviewQueue').textContent='No unresolved generation dates.';
+ }catch(e){status(e.message,true);}
 };
 load().catch(e=>status(e.message,true));
 })();
