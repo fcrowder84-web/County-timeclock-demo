@@ -3,6 +3,9 @@ const crypto=require('crypto');
 const express=require('express');
 const {createMobilePairingStore}=require('../lib/mobile-pairing');
 const {normalizePermissions}=require('../lib/permissions');
+const reviewerAuth=require('../lib/reviewer-auth');
+const {createReviewerRateLimit}=require('../lib/reviewer-rate-limit');
+const {clientAddress}=require('../lib/client-address');
 
 function effectiveEmployeePermissions(permissions){
   // Permission checkboxes are independent capabilities. Role presets choose a
@@ -12,8 +15,7 @@ function effectiveEmployeePermissions(permissions){
 }
 
 function requestAddress(req){
-  const forwarded=String(req.headers?.['x-forwarded-for']||'').split(',')[0].trim();
-  return forwarded||String(req.headers?.['x-real-ip']||req.ip||req.socket?.remoteAddress||'unknown');
+  return clientAddress(req);
 }
 
 function trustedDeviceSecret(){
@@ -22,12 +24,13 @@ function trustedDeviceSecret(){
   return crypto.createHash('sha256').update(`timeclock-trusted-device:${base}`).digest();
 }
 
-function issueTrustedDeviceCredential(employeeId){
+function issueTrustedDeviceCredential(employeeId,reviewerEpoch=null){
   const payload=Buffer.from(JSON.stringify({
     v:1,
     employee_id:Number(employeeId),
     device_id:crypto.randomBytes(16).toString('hex'),
     issued_at:Date.now(),
+    reviewer_epoch:reviewerEpoch,
   })).toString('base64url');
   const signature=crypto.createHmac('sha256',trustedDeviceSecret()).update(payload).digest('base64url');
   return `${payload}.${signature}`;
@@ -66,6 +69,7 @@ function createAuthRouter({
 }){
   const router=express.Router();
   const mobilePairing=createMobilePairingStore();
+  const reviewerLimit=createReviewerRateLimit();
 
   router.post('/logout',requireUser,async(req,res)=>{
     const token=getBearerToken(req);
@@ -90,6 +94,14 @@ function createAuthRouter({
       const credential=verifyTrustedDeviceCredential(req.body?.device_credential);
       const user=await getUserById(credential.employee_id);
       if(!user||!user.active||user.is_active===false) return res.status(401).json({error:'Trusted phone access is no longer valid'});
+      const cfg=reviewerAuth.config();
+      if(credential.reviewer_epoch || (Number(user.id)===Number(process.env.GOOGLE_REVIEW_EMPLOYEE_ID) && Number(user.id)>0)){
+        const authorization=reviewerAuth.reviewerAuthorization(user,cfg,credential.reviewer_epoch);
+        if(!authorization) return res.status(401).json({error:'Reviewer device access is no longer valid'});
+        const token=sessionStore.create(user.id,authorization.permissions,{auth_source:'google_review',reviewer_epoch:cfg.epoch});
+        await audit(user.id,'google_review_device_session','employee',user.id,{source_ip:requestAddress(req),device_id:credential.device_id});
+        return res.json({token});
+      }
       const permissions=permissionsFromUser(user);
       if(!permissions.includes('access')&&!permissions.includes('app_admin')) return res.status(403).json({error:'TimeClock access has not been granted'});
       const token=sessionStore.create(user.id,permissions,{
@@ -135,8 +147,33 @@ function createAuthRouter({
 
   router.post('/auth/mobile-code/redeem',async(req,res)=>{
     try{
-      const paired=mobilePairing.redeem(req.body?.code,requestAddress(req));
+      const address=requestAddress(req);
+      const cfg=reviewerAuth.config();
+      const normalCode=mobilePairing.hasActiveCode(req.body?.code);
+      if(cfg && !normalCode && !reviewerLimit.check()){
+        await audit(null,'google_review_login_failed','employee',null,{source_ip:address,reason:'aggregate_rate_limit'});
+        return res.status(429).json({error:'Too many incorrect code attempts. Try again later.',code:'RATE_LIMIT'});
+      }
+      if(cfg && reviewerAuth.matches(req.body?.code,cfg)){
+        mobilePairing.checkRateLimit(address);
+        const user=await getUserById(cfg.id);
+        if(!reviewerAuth.eligible(user,cfg)){
+          mobilePairing.recordFailure(address);
+          reviewerLimit.fail();
+          await audit(null,'google_review_login_failed','employee',null,{source_ip:address,reason:'ineligible_account'});
+          return res.status(401).json({error:'Invalid phone login code'});
+        }
+        mobilePairing.clearFailures(address);
+        const token=sessionStore.create(user.id,cfg.permissions,{auth_source:'google_review',reviewer_epoch:cfg.epoch});
+        const deviceCredential=issueTrustedDeviceCredential(user.id,cfg.epoch);
+        const safeUser={...user,role:'employee',is_department_head:false};
+        delete safeUser.pin;
+        await audit(user.id,'google_review_login_success','employee',user.id,{source_ip:address});
+        return res.json({message:'Phone connected to TimeClock',token,device_credential:deviceCredential,user:safeUser,permissions:[...cfg.permissions]});
+      }
+      const paired=mobilePairing.redeem(req.body?.code,address);
       const user=await getUserById(paired.employee_id);
+      if(Number(user?.id)===Number(process.env.GOOGLE_REVIEW_EMPLOYEE_ID) && Number(user?.id)>0) return res.status(401).json({error:'Invalid phone login code'});
       if(!user||!user.active||user.is_active===false){
         return res.status(403).json({error:'This employee account is not active'});
       }
@@ -164,6 +201,10 @@ function createAuthRouter({
         permissions,
       });
     }catch(err){
+      if(reviewerAuth.config() && !mobilePairing.hasActiveCode(req.body?.code) && ['INVALID_CODE','RATE_LIMIT'].includes(err.code)){
+        reviewerLimit.fail();
+        await audit(null,'google_review_login_failed','employee',null,{source_ip:requestAddress(req),reason:'invalid_code'});
+      }
       if(err.statusCode){
         return res.status(err.statusCode).json({error:err.message,code:err.code});
       }

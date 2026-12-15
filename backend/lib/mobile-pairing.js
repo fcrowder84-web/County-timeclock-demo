@@ -109,6 +109,15 @@ function createMobilePairingStore({
   return {
     issue,
     redeem,
+    hasActiveCode(rawCode){
+      const code=normalizeCode(rawCode);
+      if(!/^\d{6}$/.test(code)) return false;
+      cleanupExpired();
+      return codes.has(digest(code));
+    },
+    checkRateLimit,
+    recordFailure,
+    clearFailures: key => attempts.delete(String(key || 'unknown')),
     size: () => codes.size,
   };
 }
