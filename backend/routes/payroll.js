@@ -116,6 +116,19 @@ async function finalizationState(db,employeeId,period,{lock=false,recurringConfl
   return {approval,blockers};
 }
 
+async function assertRecurringOutputReady(db,employeeIds,period,check){
+  if(!check)return;
+  const conflicts=[];
+  for(const id of employeeIds){
+    const dates=await check(db,id,period);
+    if(dates.length)conflicts.push({employee_id:id,dates});
+  }
+  if(conflicts.length){
+    const error=new Error('Payroll output blocked: scheduled time conflicts with approved leave or manual punches. Correct affected timecards before printing or exporting.');
+    error.statusCode=409;error.recurringConflicts=conflicts;throw error;
+  }
+}
+
 function createPayrollRouter({
   requireUser,
   requireAnyPermission,
@@ -184,6 +197,10 @@ function createPayrollRouter({
         // Bound concurrency so a large employee directory does not exhaust the pool.
         for(let offset=0;offset<visible.length;offset+=8){
           await Promise.all(visible.slice(offset,offset+8).map(async row=>{
+            if(recurringConflictCheck){
+              row.recurring_conflict_dates=await recurringConflictCheck(pool,Number(row.id),period);
+              if(row.recurring_conflict_dates.length)row.has_payroll_exception=true;
+            }
             await decoratePayrollRow(row,async()=>{
               const {summary}=await loadExtraHoursSummary(pool,Number(row.id),period);
               return summary;
@@ -203,9 +220,13 @@ function createPayrollRouter({
     requireUser,
     requireAnyPermission('export_payroll'),
     async (req,res)=>{
+      let client;
       try{
         const period=await getRequestedPayPeriod(req);
-        const result=await pool.query(
+        // Use one consistent snapshot for conflict checks and payroll output.
+        if(recurringConflictCheck){client=await pool.connect();await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');}
+        const db=client||pool;
+        const result=await db.query(
           `SELECT
              e.id AS employee_id,
              e.employee_number,
@@ -215,6 +236,7 @@ function createPayrollRouter({
              d.name AS department,
              COALESCE(ppa.status,'pending') AS timecard_status,
              te.id AS time_entry_id,
+             EXISTS(SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=te.id) AS system_generated,
              to_char(te.clock_in,'MM/DD/YYYY') AS work_date,
              to_char(te.clock_in,'YYYY-MM-DD') AS work_date_iso,
              te.clock_in AS clock_in_raw,
@@ -276,12 +298,13 @@ function createPayrollRouter({
           result.rows,'employee_id',req.user,'export_payroll',canAccessEmployee,
         );
         const employeeIds=[...new Set(rows.map(row=>Number(row.employee_id)).filter(Number.isInteger))];
+        await assertRecurringOutputReady(db,employeeIds,period,recurringConflictCheck);
         let leaveRows=[];
         let lunchSettings=[];
         let lunchWaivers=[];
         if(employeeIds.length){
           const [leaveResult,lunchSettingsResult,lunchWaiversResult]=await Promise.all([
-            pool.query(
+            db.query(
               `SELECT employee_id,to_char(leave_date,'YYYY-MM-DD') AS leave_date_iso,
                       leave_type,quarter_hours,status
                  FROM leave_entries
@@ -291,7 +314,7 @@ function createPayrollRouter({
                 ORDER BY employee_id,leave_date,id`,
               [employeeIds,period.pay_period_start,period.pay_period_end],
             ),
-            pool.query(
+            db.query(
               `SELECT employee_id,to_char(effective_date,'YYYY-MM-DD') AS effective_date_iso,
                       enabled,minutes
                  FROM forced_lunch_setting_history
@@ -300,7 +323,7 @@ function createPayrollRouter({
                 ORDER BY employee_id,effective_date,id`,
               [employeeIds,period.pay_period_end],
             ),
-            pool.query(
+            db.query(
               `SELECT employee_id,to_char(work_date,'YYYY-MM-DD') AS work_date_iso,
                       active,reason,source,waived_by_employee_id
                  FROM forced_lunch_waivers
@@ -316,8 +339,8 @@ function createPayrollRouter({
           lunchWaivers=lunchWaiversResult.rows;
         }
 
-        const weeklyCapHistory = await fetchWeeklyCapHistory(pool, employeeIds, period.pay_period_end);
-        const extrasByEmployee = await fetchWeeklyExtraHours(pool, employeeIds, period.pay_period_start);
+        const weeklyCapHistory = await fetchWeeklyCapHistory(db, employeeIds, period.pay_period_end);
+        const extrasByEmployee = await fetchWeeklyExtraHours(db, employeeIds, period.pay_period_start);
         const summaries={};
         for(const employeeId of employeeIds){
           const employeeEntries=rows
@@ -341,6 +364,7 @@ function createPayrollRouter({
           });
         }
 
+        if(client)await client.query('COMMIT');
         return res.json({
           pay_period_start:period.pay_period_start,
           pay_period_end:period.pay_period_end,
@@ -349,9 +373,11 @@ function createPayrollRouter({
           timecard_summaries:summaries,
         });
       }catch(err){
+        if(client)await client.query('ROLLBACK').catch(()=>{});
+        if(err.recurringConflicts)return res.status(409).json({error:err.message,recurring_conflicts:err.recurringConflicts});
         console.error(err);
         return res.status(err.statusCode||500).json({error:err.message||'Payroll export error'});
-      }
+      }finally{if(client)client.release();}
     },
   );
 
@@ -360,9 +386,13 @@ function createPayrollRouter({
     requireUser,
     requireAnyPermission('view_payroll_records'),
     async (req,res)=>{
+      let client;
       try{
         const period=await getRequestedPayPeriod(req);
-        const result=await pool.query(
+        // Use one consistent snapshot for conflict checks and payroll output.
+        if(recurringConflictCheck){client=await pool.connect();await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');}
+        const db=client||pool;
+        const result=await db.query(
           `SELECT
              e.id AS employee_id,
              e.employee_number,
@@ -376,6 +406,7 @@ function createPayrollRouter({
              ppa.supervisor_approved_at,
              ppa.payroll_finalized_at,
              te.id AS time_entry_id,
+             EXISTS(SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=te.id) AS system_generated,
              to_char(te.clock_in,'MM/DD/YYYY') AS work_date,
              to_char(te.clock_in,'YYYY-MM-DD') AS work_date_iso,
              te.clock_in AS clock_in_raw,
@@ -431,12 +462,13 @@ function createPayrollRouter({
           result.rows,'employee_id',req.user,'view_payroll_records',canAccessEmployee,
         );
         const employeeIds=[...new Set(rows.map(row=>Number(row.employee_id)).filter(Number.isInteger))];
+        await assertRecurringOutputReady(db,employeeIds,period,recurringConflictCheck);
         let leaveRows=[];
         let lunchSettings=[];
         let lunchWaivers=[];
         if(employeeIds.length){
           const [leaveResult,lunchSettingsResult,lunchWaiversResult]=await Promise.all([
-            pool.query(
+            db.query(
               `SELECT employee_id,to_char(leave_date,'YYYY-MM-DD') AS leave_date_iso,
                       leave_type,quarter_hours,status
                  FROM leave_entries
@@ -446,7 +478,7 @@ function createPayrollRouter({
                 ORDER BY employee_id,leave_date,id`,
               [employeeIds,period.pay_period_start,period.pay_period_end],
             ),
-            pool.query(
+            db.query(
               `SELECT employee_id,to_char(effective_date,'YYYY-MM-DD') AS effective_date_iso,
                       enabled,minutes
                  FROM forced_lunch_setting_history
@@ -455,7 +487,7 @@ function createPayrollRouter({
                 ORDER BY employee_id,effective_date,id`,
               [employeeIds,period.pay_period_end],
             ),
-            pool.query(
+            db.query(
               `SELECT employee_id,to_char(work_date,'YYYY-MM-DD') AS work_date_iso,
                       active,reason,source,waived_by_employee_id
                  FROM forced_lunch_waivers
@@ -471,8 +503,8 @@ function createPayrollRouter({
           lunchWaivers=lunchWaiversResult.rows;
         }
 
-        const weeklyCapHistory = await fetchWeeklyCapHistory(pool, employeeIds, period.pay_period_end);
-        const extrasByEmployee = await fetchWeeklyExtraHours(pool, employeeIds, period.pay_period_start);
+        const weeklyCapHistory = await fetchWeeklyCapHistory(db, employeeIds, period.pay_period_end);
+        const extrasByEmployee = await fetchWeeklyExtraHours(db, employeeIds, period.pay_period_start);
         const summaries={};
         for(const employeeId of employeeIds){
           const employeeEntries=rows
@@ -496,6 +528,7 @@ function createPayrollRouter({
           });
         }
 
+        if(client)await client.query('COMMIT');
         return res.json({
           pay_period_start:period.pay_period_start,
           pay_period_end:period.pay_period_end,
@@ -504,9 +537,11 @@ function createPayrollRouter({
           timecard_summaries:summaries,
         });
       }catch(err){
+        if(client)await client.query('ROLLBACK').catch(()=>{});
+        if(err.recurringConflicts)return res.status(409).json({error:err.message,recurring_conflicts:err.recurringConflicts});
         console.error(err);
         return res.status(err.statusCode||500).json({error:err.message||'Print timecards error'});
-      }
+      }finally{if(client)client.release();}
     },
   );
 
@@ -680,6 +715,6 @@ function createPayrollRouter({
   return router;
 }
 
-module.exports={createPayrollRouter,finalizationState};
+module.exports={createPayrollRouter,finalizationState,assertRecurringOutputReady};
 
 
