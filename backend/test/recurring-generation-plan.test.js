@@ -31,4 +31,9 @@ assert.strictEqual(run({day:'2026-03-08',revisions:[{...revision,effective_date:
 assert.deepStrictEqual(enumerateDays('2026-12-31','2027-01-01'),['2026-12-31','2027-01-01']);
 assert.throws(()=>enumerateDays('2026-02-30','2026-03-01'));
 assert.throws(()=>enumerateDays('2026-01-01','2026-02-01'));
+const future={...revision,id:'2',effective_date:'2026-12-21'};
+const pause={...revision,id:'3',effective_date:'2026-12-18',state:'suspended'};
+assert.equal(selectedRevision([revision,future,pause],'2026-12-18').id,'3');
+assert.equal(selectedRevision([revision,future,pause],'2026-12-21').id,'2');
+assert.equal(selectedRevision([revision,future,pause,{...future,id:'4',state:'removed'}],'2026-12-21').id,'4');
 console.log('recurring generation planner tests: PASS');
