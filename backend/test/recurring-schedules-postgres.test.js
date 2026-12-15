@@ -150,6 +150,7 @@ async function main(){
     const blocker=await owner.connect();
     try{
       await blocker.query('BEGIN');
+      await blocker.query('SELECT id FROM employees WHERE id=2 FOR UPDATE');
       await blocker.query("SELECT * FROM leave_entries WHERE employee_id=2 FOR UPDATE");
       assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'concurrent_change_or_timeout');
       assert.equal(await findGeneration(appPool,2,'2026-11-19'),null);
