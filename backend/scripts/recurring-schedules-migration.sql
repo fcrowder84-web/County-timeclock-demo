@@ -19,4 +19,23 @@ CREATE INDEX recurring_schedule_revisions_employee_idx
   ON recurring_schedule_revisions(employee_id,id DESC);
 GRANT SELECT, INSERT ON recurring_schedule_revisions TO timeclock_app;
 GRANT USAGE, SELECT ON SEQUENCE recurring_schedule_revisions_id_seq TO timeclock_app;
+-- Durable generation provenance, independent of mutable/deletable time entries.
+ALTER TABLE recurring_schedule_revisions ADD CONSTRAINT recurring_revision_employee_unique UNIQUE(id,employee_id);
+CREATE TABLE recurring_generation_days (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  employee_id integer NOT NULL REFERENCES employees(id),
+  work_date date NOT NULL,
+  revision_id bigint NOT NULL,
+  disposition text NOT NULL CHECK (disposition IN ('generated','suppressed')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(employee_id,work_date),
+  FOREIGN KEY(revision_id,employee_id) REFERENCES recurring_schedule_revisions(id,employee_id)
+);
+CREATE TABLE recurring_generation_entries (
+  generation_id bigint NOT NULL REFERENCES recurring_generation_days(id),
+  time_entry_id bigint NOT NULL UNIQUE,
+  PRIMARY KEY(generation_id,time_entry_id)
+);
+GRANT SELECT, INSERT ON recurring_generation_days, recurring_generation_entries TO timeclock_app;
+GRANT USAGE, SELECT ON SEQUENCE recurring_generation_days_id_seq TO timeclock_app;
 COMMIT;
