@@ -9,12 +9,14 @@ const {processDay}=require('../lib/recurring-generation-job');
 const {findGeneration}=require('../lib/recurring-generation-store');
 const {recurringConflictDays}=require('../lib/recurring-generation-conflicts');
 const {replaceDayPunchSequence}=require('../lib/punch-sequence');
+const {createQuickPunchRouter}=require('../routes/quick-punch');
+const {createLeaveRouter}=require('../routes/leave');
 
 async function main(){
   const url=new URL(process.env.RECURRING_TEST_DATABASE_URL||'');
   if(url.hostname!=='127.0.0.1'||url.pathname!=='/recurring_test')throw Error('Disposable recurring_test database required');
   const owner=new Pool({connectionString:url.toString(),options:'-c timezone=America/New_York'});
-  let app;
+  let app,liveApp;
   const read=file=>fs.readFileSync(path.join(__dirname,'../..',file),'utf8');
   try{
     const empty=await owner.query("SELECT to_regclass('public.employees') AS table_name");
@@ -25,15 +27,15 @@ async function main(){
     const c=await owner.connect();
     try{await c.query(snapshot);await c.query('SET search_path TO public');}finally{c.release();}
     await owner.query(`INSERT INTO departments(id,name) VALUES(10,'Synthetic Test');
-      INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1,'Test','Admin',10),(2,'Test','Official',10);
-      INSERT INTO settings(key,value) VALUES('pay_period_start_date','2026-11-16'),('pay_period_length_days','14');`);
+      INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1,'Test','Admin',10),(2,'Test','Official',10),(3,'Test','Worker',10);
+      INSERT INTO settings(key,value) VALUES('pay_period_start_date','2026-11-16'),('pay_period_length_days','14'),('force_gps','false');`);
     for(const file of ['012_pending_punch_placeholders.sql','013_forced_lunch.sql','014_forced_lunch_setting_history.sql','018_weekly_hours_cap.sql','019_payroll_entry_invariants.sql','020_weekly_hours_cap_history.sql','021_calendar_day_punch_state.sql','20261103_weekly_cap_extra_hours_supervisor_override.sql']){
       await owner.query(read('migrations/'+file));
     }
     await owner.query(`GRANT USAGE ON SCHEMA public TO timeclock_app;
       GRANT SELECT ON ALL TABLES IN SCHEMA public TO timeclock_app;
       GRANT INSERT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings TO timeclock_app;
-      GRANT INSERT ON timeclock_audit_log,time_entry_audit TO timeclock_app;
+      GRANT INSERT ON timeclock_audit_log,time_entry_audit,time_punch_metadata TO timeclock_app;
       GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO timeclock_app;
       INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source)
       VALUES (2,'2026-11-16',40,'synthetic-test') ON CONFLICT(employee_id,effective_date) DO UPDATE SET weekly_hours_cap=40;`);
@@ -67,9 +69,58 @@ async function main(){
     assert.equal((await processDay(app,2,'2026-11-18')).reason,'already_processed');
     assert.deepEqual(await recurringConflictDays(app,2,period),[]);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM time_entry_audit')).rows[0].count,2);
+    // Hold the actual generation transaction after it acquires employee 2's
+    // row. Unrelated employee 3 must be able to use real clock routes.
+    liveApp=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York'});
+    const noop=(_req,_res,next)=>next&&next();
+    const makeRes=()=>({statusCode:200,body:null,status(n){this.statusCode=n;return this;},json(body){this.body=body;return this;}});
+    const route=(router,verb,url)=>router.stack.find(x=>x.route?.path===url&&x.route.methods[verb]).route.stack.at(-1).handle;
+    const punchRouter=createQuickPunchRouter({pool:liveApp,requireUser:noop,requireAnyPermission:()=>noop,audit:async()=>{}});
+    let unlock,notify;
+    const held=new Promise(r=>{unlock=r;}),acquired=new Promise(r=>{notify=r;});
+    const wrapped={connect:async()=>{const c=await liveApp.connect();return {
+      query:async(sql,args)=>{const result=await c.query(sql,args);if(sql.includes('FOR UPDATE NOWAIT')){notify();await held;}return result;},
+      release:()=>c.release()
+    };}};
+    const generation=processDay(wrapped,2,'2026-11-20');
+    await Promise.race([acquired,generation.then(r=>{throw Error('Generation exited before lock '+JSON.stringify(r));})]);
+    try{
+      const req={user:{id:3,first_name:'Test',permissions:['clock_in_out']},body:{location_status:'unavailable'},headers:{}};
+      const inRes=makeRes();
+      await Promise.race([route(punchRouter,'post','/clock-in')(req,inRes),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Unrelated clock-in blocked')),3000);t.unref();})]);
+      assert.equal(inRes.statusCode,200,JSON.stringify(inRes.body));
+      // Shift only the disposable punch earlier, to bypass the real 5-minute
+      // cooldown. Skip clock-out at the first six minutes of a local date.
+      const enoughTime=(await owner.query("SELECT localtime > time '00:06' AS yes")).rows[0].yes;
+      if(enoughTime){
+        await owner.query("UPDATE time_entries SET clock_in=clock_in-interval '6 minutes' WHERE id=$1",[inRes.body.entry.id]);
+        const outRes=makeRes();
+        await Promise.race([route(punchRouter,'post','/clock-out')(req,outRes),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Unrelated clock-out blocked')),3000);t.unref();})]);
+        assert.equal(outRes.statusCode,200,JSON.stringify(outRes.body));
+      }
+      assert.equal((await processDay(liveApp,2,'2026-11-20')).reason,'concurrent_change_or_timeout');
+    }finally{unlock();}
+    assert.equal((await generation).state,'generated');
+    // Exercise the real leave mutation route while it holds the same
+    // employee lock. Generation must defer, not overwrite a pending change.
+    let releaseLeave,leaveLocked;
+    const waitLeave=new Promise(r=>{releaseLeave=r;}),gotLeave=new Promise(r=>{leaveLocked=r;});
+    const leavePool={connect:async()=>{const c=await liveApp.connect();return {
+      query:async(sql,args)=>{const result=await c.query(sql,args);if(sql==='SELECT id FROM employees WHERE id=$1 FOR UPDATE'){leaveLocked();await waitLeave;}return result;},
+      release:()=>c.release()
+    };},query:(...args)=>liveApp.query(...args)};
+    const leaveRouter=createLeaveRouter({pool:leavePool,requireUser:noop,audit:async()=>{},canAccessEmployee:async()=>true,getRequestedPayPeriod:async()=>period,userHasAnyPermission:()=>true});
+    const leaveRes=makeRes();
+    const leaveWrite=route(leaveRouter,'post','/leave')({user:{id:2},body:{employee_id:2,leave_type:'vacation',start_date:'2026-11-23',end_date:'2026-11-23',hours:8}},leaveRes);
+    await Promise.race([gotLeave,leaveWrite.then(()=>{throw Error('Leave route exited before lock '+JSON.stringify(leaveRes.body));})]);
+    try{assert.equal((await processDay(liveApp,2,'2026-11-23')).reason,'concurrent_change_or_timeout');}
+    finally{releaseLeave();}
+    await leaveWrite;
+    assert.equal(leaveRes.statusCode,201,JSON.stringify(leaveRes.body));
+    assert.notEqual((await processDay(liveApp,2,'2026-11-23')).state,'generated');
     await owner.query("INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status,payroll_finalized_at) VALUES(2,'2026-11-16','2026-11-29','payroll_finalized',now())");
     assert.equal((await processDay(app,2,'2026-11-19')).reason,'timecard_locked');
     console.log('Recurring generation repository-schema integration tests: PASS');
-  }finally{if(app)await app.end();await owner.end();}
+  }finally{if(liveApp)await liveApp.end();if(app)await app.end();await owner.end();}
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});
