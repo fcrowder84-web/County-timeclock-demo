@@ -80,7 +80,7 @@ $('showHistory').onclick=async()=>{try{
  $('historyPanel').hidden=false;
 }catch(e){status(e.message,true);}};
 const reasonLabels={
- no_active_schedule:'No active schedule',not_scheduled:'Not a scheduled workday',inactive_employee:'Employee inactive',
+ already_processed:'Previously generated or intentionally suppressed — no regeneration',no_active_schedule:'No active schedule',not_scheduled:'Not a scheduled workday',inactive_employee:'Employee inactive',
  day_not_complete:'Day has not ended',timecard_locked:'Timecard signed, approved or finalized',
  existing_or_voided_entry:'Existing or previously voided entry',pending_request:'Pending correction or lunch request',
  pending_leave:'Pending leave',county_holiday_calendar_missing:'County holiday calendar not configured for year',
