@@ -303,9 +303,6 @@
                 Home
             </button>
 
-            <button id="departmentStructureBtn" class="btn-primary hidden" style="float:right;margin-right:10px;" onclick="goDepartmentStructure()">
-                Department Structure
-            </button>
 
             <div id="userInfo"></div>
 
@@ -472,21 +469,6 @@
             window.location.href = "/index.html";
         }
 
-        function goDepartmentStructure() {
-            window.location.href = "/department-structure.html";
-        }
-
-        async function checkDepartmentStructureAccess() {
-            const button = document.getElementById("departmentStructureBtn");
-            if (!button) return;
-            try {
-                const response = await apiFetch(`${apiBase}/supervisor/department-structure-access`);
-                const data = await response.json().catch(() => ({}));
-                button.classList.toggle("hidden", !response.ok || !data.allowed);
-            } catch (_) {
-                button.classList.add("hidden");
-            }
-        }
 
         function openUnifiedTimecard(employeeId) {
             const params = new URLSearchParams();
@@ -644,7 +626,6 @@
             if (hasPermission("approve_punch_correction")) loadRequests();
             else document.getElementById("requestsBox").innerHTML = "";
 
-            checkDepartmentStructureAccess();
 
             if (selectedEmployeeId) viewTimecard(selectedEmployeeId);
         }
