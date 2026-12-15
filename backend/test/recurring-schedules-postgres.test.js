@@ -8,6 +8,7 @@ const express=require('express');
 const {Pool}=require('pg');
 const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
 const {persistCandidate,findGeneration}=require('../lib/recurring-generation-store');
+const {processDay}=require('../lib/recurring-generation-job');
 const {canManageTeamStructureScope}=require('../lib/team-scope');
 const {userHasPermission}=require('../lib/permissions');
 
@@ -22,18 +23,24 @@ async function main(){
     await owner.query(`
       CREATE ROLE timeclock_app LOGIN PASSWORD 'recurring-test-only';
       CREATE TABLE employees(id integer PRIMARY KEY,department_id integer,first_name text,last_name text,active boolean,is_active boolean);
+      ALTER TABLE employees ADD COLUMN weekly_hours_cap numeric;
       CREATE TABLE timeclock_audit_log(id serial PRIMARY KEY,actor_employee_id integer,action text,target_type text,target_id text,details jsonb);
       CREATE TABLE pay_period_approvals(employee_id integer,pay_period_start date,pay_period_end date,status text,employee_signed_at timestamptz,supervisor_approved_at timestamptz,payroll_finalized_at timestamptz);
       CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamptz,clock_out timestamptz,deleted_at timestamptz,notes text,status text);
-      CREATE TABLE leave_entries(employee_id integer,leave_date date,status text,quarter_hours integer);
+      CREATE TABLE leave_entries(employee_id integer,leave_date date,status text,quarter_hours integer,leave_type text DEFAULT 'vacation');
       CREATE TABLE time_change_requests(employee_id integer,time_entry_id integer,status text,requested_clock_in timestamptz,requested_clock_out timestamptz);
       CREATE TABLE forced_lunch_waiver_requests(employee_id integer,work_date date,status text);
       CREATE TABLE forced_lunch_setting_history(employee_id integer,effective_date date,enabled boolean,minutes integer);
       CREATE TABLE forced_lunch_waivers(employee_id integer,work_date date,active boolean);
       INSERT INTO employees VALUES (1,10,'Admin','All',true,true),(2,10,'Employee','One',true,true),(3,20,'Employee','Two',true,true),(4,10,'Employee','Inactive',false,false);
+      CREATE TABLE weekly_hours_cap_history(id serial PRIMARY KEY,employee_id integer,effective_date date,weekly_hours_cap numeric);
+      CREATE TABLE weekly_cap_extra_hours(employee_id integer,pay_period_start date,week_number integer,extra_hours numeric);
+      CREATE TABLE settings(key text,value text);
+      INSERT INTO settings VALUES ('pay_period_start_date','2026-11-16'),('pay_period_length_days','14');
+      INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap) VALUES (2,'2026-11-16',40);
       GRANT USAGE ON SCHEMA public TO timeclock_app;
       GRANT SELECT ON ALL TABLES IN SCHEMA public TO timeclock_app;
-      GRANT SELECT,UPDATE ON employees TO timeclock_app;
+      GRANT SELECT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings TO timeclock_app;
       GRANT INSERT ON timeclock_audit_log,time_entries TO timeclock_app;
       GRANT USAGE,SELECT ON SEQUENCE time_entries_id_seq TO timeclock_app;
       GRANT USAGE,SELECT ON SEQUENCE timeclock_audit_log_id_seq TO timeclock_app;
@@ -136,6 +143,25 @@ async function main(){
     assert.equal(await findGeneration(appPool,2,'2026-11-20'),null);
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM time_entries')).rows[0].n,1);
     await owner.query('GRANT INSERT ON timeclock_audit_log TO timeclock_app');
+    // Exercise the actual job's final revalidation and transaction locks.
+    const blocker=await owner.connect();
+    try{
+      await blocker.query('BEGIN');
+      await blocker.query("SELECT * FROM leave_entries WHERE employee_id=2 FOR UPDATE");
+      assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'concurrent_change_or_timeout');
+      assert.equal(await findGeneration(appPool,2,'2026-11-19'),null);
+    }finally{await blocker.query('ROLLBACK');blocker.release();}
+    assert.equal((await processDay(appPool,2,'2026-11-19')).state,'generated');
+    const jobRecord=await findGeneration(appPool,2,'2026-11-19');
+    assert.equal(jobRecord.entry_ids.length,2);
+    assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'already_processed');
+    await owner.query('UPDATE time_entries SET deleted_at=now() WHERE id=ANY($1::int[])',[jobRecord.entry_ids]);
+    assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'already_processed');
+    assert.equal((await processDay(appPool,2,'2026-11-24')).reason,'full_day_approved_leave');
+    assert.equal((await processDay(appPool,2,'2026-12-01')).reason,'timecard_locked');
+    // The normal cap-history calculation is a mandatory final check.
+    assert.equal((await processDay(appPool,2,'2026-11-13')).reason,'payroll_calculation_needs_review');
+    assert.equal(await findGeneration(appPool,2,'2026-11-13'),null);
     console.log('Recurring schedules PostgreSQL integration tests: PASS');
   }finally{if(server)await new Promise(resolve=>server.close(resolve));if(appPool)await appPool.end();await owner.end();}
 }
