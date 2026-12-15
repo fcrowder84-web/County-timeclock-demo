@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const {visibleRecurringConflictDays}=require('../lib/recurring-generation-conflicts');
 const { canEditPunch, hasPayrollOverride } = require('../lib/punch-edit-authority');
 const { summarizeTimecard } = require('../lib/timecard-summary');
 const { fetchWeeklyCapHistory } = require('../lib/weekly-cap-history');
@@ -282,6 +283,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         approval,
         can_edit_entries: canEditEntries,
         entries: entriesResult.rows,
+        recurring_conflict_dates: await visibleRecurringConflictDays(pool,req.user.id,period,entriesResult.rows,leaveResult.rows),
         leave_entries: leaveResult.rows,
         lunch_waivers: lunchWaiverResult.rows,
         lunch_requests: lunchRequestResult.rows,
