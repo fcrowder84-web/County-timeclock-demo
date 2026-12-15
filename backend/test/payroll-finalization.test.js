@@ -1,7 +1,8 @@
 'use strict';
 
 const assert=require('assert');
-const {finalizationState}=require('../routes/payroll');
+const {finalizationState,assertRecurringOutputReady}=require('../routes/payroll');
+const {displayedRecurringConflictDays}=require('../lib/recurring-generation-conflicts');
 
 const period={pay_period_start:'2026-09-07',pay_period_end:'2026-09-20'};
 
@@ -94,6 +95,13 @@ function fakeDb({
   assert(!openPunchQuery.includes('CURRENT_DATE')&&!openPunchQuery.includes('NOW()'),
     'a prior-day incomplete punch must continue to block finalization');
 
+  const conflict=async(_db,id)=>id===2?['2026-09-08']:[];
+  await assert.rejects(assertRecurringOutputReady({},[2,3],period,conflict),e=>e.statusCode===409&&e.recurringConflicts[0].employee_id===2);
+  await assertRecurringOutputReady({},[3],period,conflict);
+  state=await finalizationState(fakeDb(),2,period,{recurringConflictCheck:conflict});
+  assert(state.blockers.some(b=>b.includes('2026-09-08')));
+  assert.deepEqual(displayedRecurringConflictDays([{system_generated:true,entry_date_iso:'2026-09-08'}],[{status:'approved',leave_date_iso:'2026-09-08',hours:8}]),['2026-09-08']);
+  assert.deepEqual(displayedRecurringConflictDays([{system_generated:true,entry_date_iso:'2026-09-08'},{system_generated:false,entry_date_iso:'2026-09-08'}],[]),['2026-09-08']);
   console.log('payroll-finalization tests: PASS');
 })().catch(err=>{
   console.error(err);
