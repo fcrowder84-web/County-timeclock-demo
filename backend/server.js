@@ -29,6 +29,7 @@ const { createLeaveRouter } = require("./routes/leave");
 const { createLunchRouter } = require("./routes/lunch");
 const { createSettingsRouter } = require("./routes/settings");
 const { createRecurringSchedulesRouter } = require("./routes/recurring-schedules");
+const { startRecurringGeneration } = require("./lib/recurring-generation-job");
 const { fetchPortalAuthorization } = require("./lib/portal-authorization");
 const { canManageTeamStructureScope } = require("./lib/team-scope");
 
@@ -393,6 +394,6 @@ app.use(createAuthRouter({requireUser,sessionStore,getBearerToken,verifyPortalTo
 app.get("/pay-periods",requireUser,async(req,res)=>{try{const current=await getCurrentPayPeriod();const config=await getPayPeriodConfig();const periodDays=Number(config.period_days);const periods=[];for(let offset=-52;offset<=1;offset+=1){const start=shiftDate(current.pay_period_start,offset*periodDays);periods.push({pay_period_start:start,pay_period_end:shiftDate(start,periodDays-1),is_current:offset===0,is_future:offset>0});}res.json({current,periods:periods.reverse()});}catch(err){console.error(err);res.status(err.statusCode||500).json({error:err.message||"Pay period lookup failed"});}});app.use(createEmployeeRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod}));
 app.post("/employee/change-pin",requireUser,async(req,res)=>{if(req.user.auth_source==="portal")return res.status(400).json({error:"Employee Portal users manage their password in Employee Portal"});const{new_pin}=req.body;if(!new_pin||new_pin.length<4)return res.status(400).json({error:"New PIN must be at least 4 digits"});try{await pool.query(`UPDATE employees SET pin=$1,must_change_pin=false WHERE id=$2`,[new_pin,req.user.id]);res.json({message:"PIN changed successfully"});}catch(err){console.error(err);res.status(500).send("Change PIN error");}});
 app.post("/supervisor/reset-pin",requireUser,requireAnyPermission("manage_employee_timeclock_settings"),async(req,res)=>{const{employee_id}=req.body;try{const targetResult=await pool.query(`SELECT auth_source FROM employees WHERE id=$1`,[employee_id]);if(!targetResult.rows.length)return res.status(404).json({error:"Employee not found"});if(targetResult.rows[0].auth_source==="portal")return res.status(400).json({error:"Employee Portal users do not use a TimeClock PIN"});const access=await canAccessEmployee(req.user,employee_id,["manage_employee_timeclock_settings"]);if(!access)return res.status(403).json({error:"Access denied"});await pool.query(`UPDATE employees SET pin='1111',must_change_pin=true WHERE id=$1`,[employee_id]);res.json({message:"PIN reset to 1111. Employee must change PIN at next login."});}catch(err){console.error(err);res.status(500).send("Reset PIN error");}});
-app.listen(3000,()=>console.log("Server running on port 3000"));
+app.listen(3000,()=>{console.log("Server running on port 3000");startRecurringGeneration(pool);});
 
 
