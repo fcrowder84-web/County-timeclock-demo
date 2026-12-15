@@ -18,6 +18,7 @@ async function editCard(card, permissions = ['edit_payroll_time']) {
       const q = String(sql).replace(/\s+/g, ' ');
       queries.push(q);
       if (['BEGIN', 'ROLLBACK', 'COMMIT'].includes(q)) return { rows: [] };
+      if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries'))return {rows:[{id:entry.employee_id}]};
       if (q.includes('FROM time_entries WHERE id=$1 AND deleted_at IS NULL FOR UPDATE')) return { rows: [entry] };
       if (q.includes('FROM time_entries') && q.includes('LIMIT 1') && q.includes('FOR UPDATE')) return { rows: [] };
       if (q.includes('FROM pay_period_approvals') && q.includes('source_period')) return { rows: [{ ...card, source_period: true, destination_period: true }] };
