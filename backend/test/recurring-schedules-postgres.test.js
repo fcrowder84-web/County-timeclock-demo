@@ -177,6 +177,19 @@ async function main(){
     // The normal cap-history calculation is a mandatory final check.
     assert.equal((await processDay(appPool,2,'2026-11-13')).reason,'payroll_calculation_needs_review');
     assert.equal(await findGeneration(appPool,2,'2026-11-13'),null);
+    // Date suppression is explicit, permanent, scoped, and cannot touch generated rows.
+    assert.equal((await call('/3/suppress','scoped',{work_date:'2026-11-18',reason:'Not working'})).status,403);
+    assert.equal((await call('/2/suppress','global',{work_date:'2026-11-18',reason:''})).status,400);
+    assert.equal((await call('/2/suppress','global',{work_date:'2026-11-21',reason:'Weekend'})).status,409);
+    assert.equal((await call('/2/suppress','global',{work_date:'2026-12-01',reason:'Locked'})).status,409);
+    assert.equal((await call('/2/suppress','global',{work_date:'2026-11-19',reason:'Already generated'})).status,409);
+    const suppression=await call('/2/suppress','global',{work_date:'2026-11-18',reason:'Authorized one-day exception'});
+    assert.equal(suppression.status,201);
+    assert.equal((await processDay(appPool,2,'2026-11-18')).reason,'intentionally_suppressed');
+    assert.equal((await call('/2/suppress','global',{work_date:'2026-11-18',reason:'Repeat'})).status,409);
+    assert.equal((await findGeneration(appPool,2,'2026-11-18')).entry_ids.length,0);
+    assert.equal((await owner.query("SELECT count(*)::int AS n FROM timeclock_audit_log WHERE action='recurring_generation_suppressed'")).rows[0].n,1);
+    assert.equal((await call('/2/preview?start=2026-11-18&end=2026-11-18')).data.days[0].reason,'intentionally_suppressed');
     console.log('Recurring schedules PostgreSQL integration tests: PASS');
   }finally{if(server)await new Promise(resolve=>server.close(resolve));if(appPool)await appPool.end();await owner.end();}
 }
