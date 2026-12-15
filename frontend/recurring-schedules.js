@@ -2,7 +2,7 @@
 (() => {
 const $=id=>document.getElementById(id);
 const names=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
-let employees=[], revisions=[], today='', saving=false;
+let employees=[], revisions=[], latestRevisionIds={}, editingRevisionId=null, today='', saving=false;
 const api=async(path,opts={})=>{
   const r=await fetch('/api/admin/recurring-schedules'+path,{...opts,headers:{Authorization:'Bearer '+localStorage.getItem('timeclock_token'),'Content-Type':'application/json'}});
   const d=await r.json().catch(()=>({}));
@@ -11,7 +11,7 @@ const api=async(path,opts={})=>{
 };
 const status=(s,error=false)=>{$('status').textContent=s;$('status').className=error?'error':'';};
 const tomorrow=()=>{const d=new Date(today+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+1);return d.toISOString().slice(0,10);};
-const current=()=>revisions.find(r=>String(r.employee_id)===$('employee').value);
+const current=()=>revisions.find(r=>r.id===editingRevisionId&&String(r.employee_id)===$('employee').value)||revisions.find(r=>String(r.employee_id)===$('employee').value);
 const selectedDays=()=>Array.from($('days').querySelectorAll('input:checked'),el=>Number(el.value));
 const clock=v=>{const [h,m]=v.split(':').map(Number);return h*60+m;};
 function preview(){
@@ -28,9 +28,10 @@ function buttons(){
  $('showHistory').disabled=saving||!r;
  $('employee').disabled=saving;
 }
-function edit(){
+function edit(revisionId=null){
+ editingRevisionId=typeof revisionId==='string'?revisionId:null;
  const r=current();
- $('revisionInfo').textContent=r?'Latest revision: '+r.state+' · effective '+r.effective_date+(r.end_date?' · ends '+r.end_date:''):'No saved schedule.';
+ $('revisionInfo').textContent=r?(r.timeline==='pending'?'Pending change: ':'Current schedule: ')+r.state+' · effective '+r.effective_date+(r.end_date?' · ends '+r.end_date:''):'No saved schedule.';
  $('clockIn').value=r?.clock_in||'08:00';$('clockOut').value=r?.clock_out||'17:00';$('lunch').value=r?.lunch_minutes??60;
  $('effective').min=tomorrow();$('effective').value=r&&r.effective_date>today?r.effective_date:tomorrow();
  $('endDate').value=r?.end_date&&r.end_date>today?r.end_date:'';
@@ -39,7 +40,7 @@ function edit(){
 }
 function describe(r){return r.state+' · '+r.effective_date+(r.end_date?' to '+r.end_date:'')+' · '+r.days.map(d=>names[d-1]).join(', ')+' · '+r.clock_in+'–'+r.clock_out+' · lunch '+r.lunch_minutes+' min';}
 async function load(select){
- const d=await api('');employees=d.employees;revisions=d.revisions;today=d.today;
+ const d=await api('');employees=d.employees;revisions=d.revisions;latestRevisionIds=d.latest_revision_ids;today=d.today;
  $('generationStatus').textContent=d.generation_enabled?'Automatic daily generation is enabled.':'Automatic generation is disabled; previews and schedule management only.';
  $('employee').replaceChildren();
  for(const e of employees){const opt=document.createElement('option');opt.value=e.id;opt.textContent=e.last_name+', '+e.first_name+(e.active&&e.is_active!==false?'':' (inactive)');$('employee').append(opt);}
@@ -48,8 +49,8 @@ async function load(select){
  for(const r of revisions){
   const e=employees.find(e=>e.id===r.employee_id);if(!e)continue;
   const li=document.createElement('li'), b=document.createElement('button');
-  li.textContent=e.first_name+' '+e.last_name+' — '+describe(r)+' ';
-  b.type='button';b.textContent='Manage';b.onclick=()=>{$('employee').value=e.id;edit();$('scheduleForm').scrollIntoView({behavior:'smooth'});};
+  li.textContent=e.first_name+' '+e.last_name+' — '+(r.timeline==='pending'?'PENDING: ':'CURRENT: ')+describe(r)+(r.timeline==='current'&&r.end_date&&r.end_date<today?' (expired)':'')+' ';
+  b.type='button';b.textContent='Manage';b.onclick=()=>{$('employee').value=e.id;edit(r.id);$('scheduleForm').scrollIntoView({behavior:'smooth'});};
   li.append(b);$('scheduleList').append(li);
  }
  if(!revisions.length)$('scheduleList').textContent='No schedules configured.';
@@ -61,10 +62,12 @@ async function save(state){
  if(!$('scheduleForm').reportValidity())return;
  const id=$('employee').value,r=current();
  if(state!=='active'&&!r)return;
- if(!confirm('Save '+state+' schedule revision effective '+$('effective').value+'? Existing timecards will not change.'))return;
+ const later=revisions.filter(x=>String(x.employee_id)===id&&x.effective_date>$('effective').value);
+ const warning=later.length?' Later scheduled changes remain in effect on '+later.map(x=>x.effective_date+' ('+x.state+')').join(', ')+'. Edit those changes separately if needed.':'';
+ if(!confirm('Save '+state+' schedule revision effective '+$('effective').value+'? Existing timecards will not change.'+warning))return;
  saving=true;buttons();
  try {
-  await api('/'+encodeURIComponent(id),{method:'POST',body:JSON.stringify({expected_revision_id:r?.id??null,state,effective_date:$('effective').value,end_date:$('endDate').value||null,days:selectedDays(),clock_in:$('clockIn').value,clock_out:$('clockOut').value,lunch_minutes:Number($('lunch').value)})});
+  await api('/'+encodeURIComponent(id),{method:'POST',body:JSON.stringify({expected_revision_id:latestRevisionIds[id]??null,state,effective_date:$('effective').value,end_date:$('endDate').value||null,days:selectedDays(),clock_in:$('clockIn').value,clock_out:$('clockOut').value,lunch_minutes:Number($('lunch').value)})});
   await load(id);status('Schedule revision saved. No timecards were changed.');
  }catch(e){status(e.message,true);}
  finally{saving=false;buttons();}
