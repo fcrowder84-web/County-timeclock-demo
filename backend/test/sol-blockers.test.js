@@ -106,6 +106,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql,args){
         const q=compact(sql);queries.push(q);
         if(['BEGIN','COMMIT','ROLLBACK'].includes(q)) return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
         if(q.includes('FROM pay_period_approvals')&&q.includes('LIMIT 1')) return {rows:[finalized]};
         if(q.includes('FROM pay_period_approvals ppa')) return {rows:[finalized]};
         if(q.includes('FROM time_entries')&&q.includes('clock_in < COALESCE')) return {rows:[]};
@@ -145,6 +146,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql){
         const q=compact(sql);
         if(['BEGIN','ROLLBACK'].includes(q)) return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
         if(q.startsWith('SELECT * FROM time_change_requests')) return {rows:[{
           id:7,employee_id:8,time_entry_id:null,status:'pending',
           requested_clock_in:'2026-09-15 08:00:00',
@@ -191,6 +193,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql){
         const q=compact(sql);
         if(['BEGIN','ROLLBACK'].includes(q)) return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
         if(q.startsWith('SELECT * FROM time_change_requests')) return {rows:[{
           id:9,employee_id:8,time_entry_id:null,status:'pending',
           requested_clock_in:'2026-09-15 08:00:00',requested_clock_out:null,
