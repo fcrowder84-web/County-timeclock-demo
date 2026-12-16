@@ -3,6 +3,8 @@
 // migrations, not production records. The CI service is disposable.
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
+const vm=require('node:vm');
+const {normalizePermissions,deriveLegacyRole}=require('../lib/permissions');
 const path=require('node:path');
 const {Pool}=require('pg');
 const {processDay,recordReview,runRecurringGeneration}=require('../lib/recurring-generation-job');
@@ -108,6 +110,16 @@ async function main(){
     assert.deepEqual(await recurringConflictDays(app,2,period),[]);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM time_entry_audit')).rows[0].count,2);
     for(const url of ['/payroll/export-current-period','/payroll/print-timecards'])assert.equal((await output(url)).statusCode,200,'Corrected timecard should be available again');
+    // Invalid cap-extra cannot slip through print/CSV while finalization
+    // correctly blocks it. No result rows are returned.
+    await owner.query("INSERT INTO weekly_cap_extra_hours(employee_id,pay_period_start,week_number,extra_hours) VALUES(2,'2026-11-16',1,1)");
+    for(const url of ['/payroll/export-current-period','/payroll/print-timecards']){
+      const rejected=await output(url);
+      assert.equal(rejected.statusCode,409,JSON.stringify(rejected.body));
+      assert.match(rejected.body.error,/Employee #2.*week 1/);
+      assert(!rejected.body.rows);
+    }
+    await owner.query("DELETE FROM weekly_cap_extra_hours WHERE employee_id=2");
     // Hold the actual generation transaction after it acquires employee 2's
     // row. Unrelated employee 3 must be able to use real clock routes.
     liveApp=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York'});
@@ -281,8 +293,9 @@ async function main(){
     assert.equal(await findGeneration(app,8,'2026-11-19'),null);
     assert(!(await unresolvedRecurringDays(app,8,period)).includes('2026-11-19'));
     // Real transition, not just seeded data.
-    await owner.query('UPDATE employees SET active=false,is_active=false WHERE id=8');
-    await owner.query('UPDATE employees SET active=true,is_active=true,access_removed_at=NULL WHERE id=8');
+    await liveApp.query('UPDATE employees SET active=false,is_active=false WHERE id=8');
+    await liveApp.query('UPDATE employees SET active=true,is_active=true,access_removed_at=NULL WHERE id=8');
+    await assert.rejects(liveApp.query('UPDATE recurring_employment_gaps SET end_date=NULL WHERE employee_id=8'),e=>e.code==='42501');
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM recurring_employment_gaps WHERE employee_id=8 AND end_date IS NOT NULL')).rows[0].n,2);
     // Manual work plus approved leave exceeds the scheduled net. An explicit
     // acknowledgement accepts exactly the reviewed facts and no later change.
@@ -313,6 +326,18 @@ async function main(){
     assert.equal(dst.dst_uncertain,true);
     assert.equal((await loadExtraHoursSummary(app,10,past)).summary.period.total_worked_hours,2.5);
     assert.deepEqual(await unresolvedRecurringDays(app,10,past),['2026-11-01']);
+    // The output implementation must agree if inspected independently of its
+    // recurring guard, and must block when the real guard is enabled.
+    for(const url of ['/payroll/export-current-period','/payroll/print-timecards']){
+      const scoped={...shared,canAccessEmployee:async(_u,id)=>Number(id)===10};
+      const inspect=createPayrollRouter({...scoped,recurringConflictCheck:recurringConflictDays});
+      const inspected=makeRes();await route(inspect,'get',url)({user:{id:1}},inspected);
+      assert.equal(inspected.statusCode,200,JSON.stringify(inspected.body));
+      assert.equal(inspected.body.timecard_summaries[10].period.total_worked_hours,2.5);
+      const guarded=createPayrollRouter({...scoped,recurringConflictCheck:recurringPayrollReviewDays});
+      const denied=makeRes();await route(guarded,'get',url)({user:{id:1}},denied);
+      assert.equal(denied.statusCode,409);assert.deepEqual(denied.body.recurring_conflicts,[{employee_id:10,dates:['2026-11-01']}]);
+    }
     // Cross-actor schedule saves need compatible key-share locks on actors.
     const future=(await owner.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date+21,'YYYY-MM-DD') AS day")).rows[0].day;
     const schedulePayload={state:'active',effective_date:future,days:[1,2,3,4,5],clock_in:'08:00',clock_out:'16:00',lunch_minutes:0};
@@ -323,6 +348,74 @@ async function main(){
     const priorRevision=(await owner.query('SELECT id::text AS id FROM recurring_schedule_revisions WHERE employee_id=7 ORDER BY id DESC LIMIT 1')).rows[0].id;
     const lockedSchedule=await save(1,7,priorRevision);
     assert.equal(lockedSchedule.statusCode,409,JSON.stringify(lockedSchedule.body));assert.match(lockedSchedule.body.error,/locked timecard/);
+    // Scope and detail reads must share a single snapshot, even if a
+    // department transfer occurs after the first authorization query.
+    await owner.query("INSERT INTO departments(id,name) VALUES(20,'Transferred')");
+    const scopedOne=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York',max:1,connectionTimeoutMillis:1500});
+    try{
+      let entered,releaseScope;const authorized=new Promise(r=>entered=r),resume=new Promise(r=>releaseScope=r);
+      let paused=false;
+      const scopedSchedule=createRecurringSchedulesRouter({...shared,pool:scopedOne,canAccessEmployee:async(_user,id,_permissions,db)=>{
+        assert(db,'Scope must use held snapshot');
+        const target=(await db.query('SELECT department_id FROM employees WHERE id=$1',[id])).rows[0];
+        if(!paused){paused=true;entered();await resume;}
+        return target?.department_id===10;
+      }});
+      const history=()=>{const r=makeRes();return route(scopedSchedule,'get','/admin/recurring-schedules/:employeeId/history')(
+        {user:{id:1,app_admin_scope:'own',department_id:10},params:{employeeId:'9'}},r).then(()=>r);};
+      const inFlight=history();
+      await Promise.race([authorized,inFlight.then(()=>{throw Error('History returned before authorization barrier');})]);
+      try{await owner.query('UPDATE employees SET department_id=20 WHERE id=9');}finally{releaseScope();}
+      assert.equal((await inFlight).statusCode,200,'Authorized snapshot may finish consistently');
+      assert.equal((await history()).statusCode,403,'New request must observe transfer');
+    }finally{await scopedOne.end();}
+    // Real PostgreSQL directory lock behavior with one app pool connection.
+    // Hold the directory advisory lock (SSO) and a target employee row (batch).
+    const syncOne=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York',max:1,connectionTimeoutMillis:1500});
+    const syncSource=read('backend/server.js').split('const APPLICATION_ROLES=')[1].split("app.post('/admin/sync-portal-directory'")[0];
+    const portalId='00000000-0000-4000-8000-000000000008';
+    try{
+      await owner.query("UPDATE employees SET auth_source='portal',portal_user_id=$1 WHERE id=8",[portalId]);
+      await owner.query("GRANT INSERT,UPDATE ON portal_directory_sync_log TO timeclock_app");
+      const sync=vm.runInNewContext('const APPLICATION_ROLES='+syncSource+';({syncPortalUser,syncPortalDirectory})',{
+        pool:syncOne,normalizePermissions,deriveLegacyRole,process:{env:{PORTAL_DIRECTORY_URL:'https://fixture.invalid',PORTAL_DIRECTORY_API_KEY:'fixture'}},
+        fetch:async()=>({ok:true,json:async()=>({employees:[{portal_user_id:portalId,first_name:'Test',last_name:'Rehired'}]})}),AbortSignal,console
+      });
+      const holder=await owner.connect();
+      try{
+        await holder.query('BEGIN');await holder.query('SELECT pg_advisory_xact_lock(84725,1)');
+        const started=Date.now();
+        await assert.rejects(sync.syncPortalUser({sub:portalId,first_name:'Test',last_name:'Rehired'}),e=>e.statusCode===503);
+        assert(Date.now()-started<2000,'SSO must not wait on batch advisory lock');
+        assert.equal((await syncOne.query('SELECT 1 AS ok')).rows[0].ok,1);
+        await holder.query('ROLLBACK');await holder.query('BEGIN');
+        await holder.query('SELECT id FROM employees WHERE id=8 FOR NO KEY UPDATE');
+        const start=Date.now();
+        await assert.rejects(sync.syncPortalDirectory(),e=>e.code==='55P03');
+        assert(Date.now()-start<2500,'Directory prelock must fail fast');
+        assert.equal((await syncOne.query('SELECT 1 AS ok')).rows[0].ok,1,'Pool slot released while target stays locked');
+      }finally{await holder.query('ROLLBACK');holder.release();}
+    }finally{await syncOne.end();}
+    // Synthetic 60-employee historical backlog, including failed review
+    // persistence and two concurrent worker instances.
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id)
+      SELECT i,'Synthetic','Load '||i,10 FROM generate_series(100,159) i;
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+      SELECT i,1,'active','2026-01-01','2026-04-30',ARRAY[1,2,3,4,5]::smallint[],'08:00','16:00',0 FROM generate_series(100,159) i;`);
+    const quiet={warn(){},info(){},error(){}}, fake=async()=>({state:'review',reason:'synthetic'});
+    const failed=await runRecurringGeneration(app,{enabled:true,log:quiet,process:fake,
+      record:async(db,id,day,state,reason,opts)=>{if(id===100&&day==='2026-01-01')throw Error('simulated review persistence failure');return recordReview(db,id,day,state,reason,opts);}});
+    assert(failed.errors>0);
+    assert(failed.processed<=200);
+    assert.equal((await owner.query("SELECT count(*)::int AS n FROM recurring_generation_reviews WHERE employee_id=100 AND work_date='2026-01-01'")).rows[0].n,0);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM recurring_generation_scan_cursor WHERE employee_id=100')).rows[0].n,0);
+    const start=Date.now();
+    const parallel=await Promise.all([runRecurringGeneration(app,{enabled:true,log:quiet,process:fake}),runRecurringGeneration(liveApp,{enabled:true,log:quiet,process:fake})]);
+    assert(parallel.every(r=>r.processed<=200));
+    assert(Date.now()-start<30000,'Bounded synthetic recovery must return promptly');
+    assert.equal((await owner.query("SELECT count(*)::int AS n FROM recurring_generation_reviews WHERE employee_id=100 AND work_date='2026-01-01'")).rows[0].n,1);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM recurring_generation_days WHERE employee_id>=100')).rows[0].n,0,'No historical auto backfill');
+    assert.equal((await owner.query("SELECT count(*)::int AS n FROM (SELECT employee_id,work_date FROM recurring_generation_reviews GROUP BY employee_id,work_date HAVING count(*)>1) dup")).rows[0].n,0);
     console.log('Recurring generation repository-schema integration tests: PASS');
   }finally{if(liveApp)await liveApp.end();if(app)await app.end();await owner.end();}
 }

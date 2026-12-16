@@ -195,8 +195,8 @@ async function main(){
     await recordReview(appPool,2,'2026-11-17','review','outside_automatic_recovery_window');
     const queue=await call('/2/review');
     assert.equal(queue.status,200);
-    assert.equal(queue.data[0].work_date,'2026-11-17');
-    assert.equal(queue.data[0].reason,'outside_automatic_recovery_window');
+    assert(queue.data.some(r=>r.work_date==='2026-11-17'&&r.reason==='outside_automatic_recovery_window'));
+    assert(queue.data.some(r=>r.work_date==='2026-11-23'&&r.reason==='coverage_changed'),'Voided generated day is unresolved');
     assert.equal((await call('/2/review','regular')).status,403);
     await recordReview(appPool,2,'2026-11-18','review','outside_automatic_recovery_window');
     assert(!(await call('/2/review')).data.some(r=>r.work_date==='2026-11-18'),'Suppressed dates must not remain unresolved');
@@ -212,6 +212,19 @@ async function main(){
     assert(!(await call('/2/review')).data.some(r=>r.work_date==='2026-11-18'));
     const queued=await call('/2/review');
     assert(queued.data.some(r=>r.reason==='outside_automatic_recovery_window'));
+    // A removed generated day stays on the queue until corrected or
+    // explicitly acknowledged against the exact current facts. A new partial
+    // leave record invalidates the acknowledgement without permitting regen.
+    const coverage=await call('/2/coverage?work_date=2026-11-23');
+    assert.equal(coverage.status,200);
+    assert.equal(coverage.data.worked_minutes,0);
+    assert.equal(coverage.data.needs_review,true);
+    const accepted=await call('/2/acknowledge','global',{work_date:'2026-11-23',reason:'Authorized unpaid day',facts_token:coverage.data.facts_token});
+    assert.equal(accepted.status,201,JSON.stringify(accepted.data));
+    assert(!(await call('/2/review')).data.some(r=>r.work_date==='2026-11-23'));
+    await owner.query("INSERT INTO leave_entries(employee_id,leave_date,status,quarter_hours) VALUES(2,'2026-11-23','approved',8)");
+    assert((await call('/2/review')).data.some(r=>r.work_date==='2026-11-23'));
+    assert.equal((await processDay(appPool,2,'2026-11-23',{enforceRecoveryWindow:false})).reason,'already_processed');
     // Save future changes out of effective-date order and ensure both appear.
     const laterDate=new Date(future);laterDate.setUTCDate(laterDate.getUTCDate()+3);
     const later=await call('/3','global',{...payload,expected_revision_id:removed.data.id,effective_date:laterDate.toISOString().slice(0,10)});

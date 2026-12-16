@@ -85,7 +85,7 @@ CREATE INDEX recurring_employment_gap_date_idx ON recurring_employment_gaps(empl
 INSERT INTO recurring_employment_gaps(employee_id,start_date)
   SELECT id,(access_removed_at AT TIME ZONE 'America/New_York')::date FROM employees
   WHERE active IS NOT TRUE OR is_active IS FALSE;
-CREATE FUNCTION recurring_record_employment_gap() RETURNS trigger LANGUAGE plpgsql AS $gap$
+CREATE FUNCTION recurring_record_employment_gap() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $gap$
 DECLARE today date := (clock_timestamp() AT TIME ZONE 'America/New_York')::date;
 BEGIN
   IF (OLD.active IS TRUE AND OLD.is_active IS NOT FALSE) AND
@@ -104,8 +104,8 @@ BEGIN
 END $gap$;
 CREATE TRIGGER recurring_employment_status AFTER UPDATE OF active,is_active ON employees
   FOR EACH ROW EXECUTE FUNCTION recurring_record_employment_gap();
-GRANT SELECT, INSERT, UPDATE ON recurring_employment_gaps TO timeclock_app;
-GRANT USAGE, SELECT ON SEQUENCE recurring_employment_gaps_id_seq TO timeclock_app;
+REVOKE ALL ON FUNCTION recurring_record_employment_gap() FROM PUBLIC;
+GRANT SELECT ON recurring_employment_gaps TO timeclock_app;
 -- Exact, immutable coverage exceptions. Editing punches, leave, revision or
 -- lunch settings invalidates a prior acknowledgement; the generation ledger
 -- remains immutable.
@@ -137,8 +137,8 @@ GRANT USAGE, SELECT ON SEQUENCE recurring_coverage_acknowledgments_id_seq TO tim
       FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
       WHERE n.nspname='public' AND c.relname LIKE 'recurring_%'),
     'indexes',(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes WHERE schemaname='public' AND tablename LIKE 'recurring_%'),
-    'trigger',(SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='public.employees'::regclass AND tgname='recurring_employment_status'),
-    'function',pg_get_functiondef('public.recurring_record_employment_gap()'::regprocedure)
+    'trigger',(SELECT jsonb_build_array(pg_get_triggerdef(oid),tgenabled) FROM pg_trigger WHERE tgrelid='public.employees'::regclass AND tgname='recurring_employment_status'),
+    'function',(SELECT jsonb_build_array(pg_get_functiondef(oid),proacl::text) FROM pg_proc WHERE oid='public.recurring_record_employment_gap()'::regprocedure)
   )::text) INTO actual_signature;
   IF previous_signature IS NULL THEN
     INSERT INTO recurring_schema_version VALUES(1,actual_signature);
