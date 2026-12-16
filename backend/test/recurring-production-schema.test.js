@@ -5,13 +5,18 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const {Pool}=require('pg');
-const {processDay}=require('../lib/recurring-generation-job');
+const {processDay,recordReview,runRecurringGeneration}=require('../lib/recurring-generation-job');
 const {findGeneration}=require('../lib/recurring-generation-store');
-const {recurringConflictDays}=require('../lib/recurring-generation-conflicts');
+const {recurringConflictDays,recurringPayrollReviewDays,unresolvedRecurringDays}=require('../lib/recurring-generation-conflicts');
 const {replaceDayPunchSequence}=require('../lib/punch-sequence');
 const {createQuickPunchRouter}=require('../routes/quick-punch');
 const {createLeaveRouter}=require('../routes/leave');
-const {createPayrollRouter}=require('../routes/payroll');
+const {createPayrollRouter,finalizationState}=require('../routes/payroll');
+const {createEmployeeRouter}=require('../routes/employee');
+const {createSupervisorRouter}=require('../routes/supervisor');
+const {installTimecardOverrides}=require('../routes/timecard-overrides');
+const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
+const express=require('express');
 
 async function main(){
   const url=new URL(process.env.RECURRING_TEST_DATABASE_URL||'');
@@ -143,6 +148,57 @@ async function main(){
     assert.notEqual((await processDay(liveApp,2,'2026-11-23')).state,'generated');
     await owner.query("INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status,payroll_finalized_at) VALUES(2,'2026-11-16','2026-11-29','payroll_finalized',now())");
     assert.equal((await processDay(app,2,'2026-11-19')).reason,'timecard_locked');
+    // No generated row does not mean payroll is complete. Simulate a long
+    // outage: one scheduled day remains uncovered after manual work, an
+    // audited skip and a full-day absence resolved the other three dates.
+    const past={pay_period_start:'2026-10-19',pay_period_end:'2026-11-01'};
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,active,is_active) VALUES(4,'Test','Missing Schedule',10,true,true);
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+        VALUES(4,1,'active','2026-10-26','2026-10-29',ARRAY[1,2,3,4,5]::smallint[],'08:00','17:00',60);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(4,'2026-10-26 08:00','2026-10-26 16:00','closed');
+      INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id)
+        VALUES(4,'2026-10-28','vacation',32,'approved',1),(4,'2026-10-29','vacation',16,'approved',1);`);
+    const shared={pool:liveApp,requireUser:noop,requireAnyPermission:()=>noop,audit:async()=>{},canAccessEmployee:async()=>true,getRequestedPayPeriod:async()=>past,userHasAnyPermission:()=>true,userHasPermission:()=>true,recurringReviewCheck:recurringPayrollReviewDays};
+    const scheduleRouter=createRecurringSchedulesRouter(shared);
+    const suppress=makeRes();
+    await route(scheduleRouter,'post','/admin/recurring-schedules/:employeeId/suppress')({user:{id:1,app_admin_scope:'all'},params:{employeeId:'4'},body:{work_date:'2026-10-27',reason:'Authorized unpaid day'}},suppress);
+    assert.equal(suppress.statusCode,201,JSON.stringify(suppress.body));
+    assert.deepEqual(await recurringConflictDays(app,4,past),[]);
+    assert.deepEqual(await unresolvedRecurringDays(app,4,past),['2026-10-29']);
+    assert.deepEqual(await unresolvedRecurringDays(app,3,past),[]);
+    const er=createEmployeeRouter(shared),lr=createLeaveRouter(shared),sr=createSupervisorRouter(shared);
+    const overrides=express.Router();installTimecardOverrides(overrides,shared);
+    const signed=makeRes();await route(er,'post','/submit-timecard')({user:{id:4}},signed);
+    assert.equal(signed.statusCode,409,JSON.stringify(signed.body));assert.match(signed.body.error,/2026-10-29/);
+    const behalf=makeRes();await route(lr,'post','/leave/submit-timecard-on-behalf')({user:{id:1},body:{employee_id:4,reason:'Test'}},behalf);
+    assert.equal(behalf.statusCode,409,JSON.stringify(behalf.body));assert.match(behalf.body.error,/2026-10-29/);
+    const override=makeRes();await route(overrides,'post','/supervisor/override-employee-signoff')({user:{id:1},body:{employee_id:4,reason:'Test'}},override);
+    assert.equal(override.statusCode,409,JSON.stringify(override.body));assert.match(override.body.error,/2026-10-29/);
+    await owner.query("INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status,employee_signed_at) VALUES(4,'2026-10-19','2026-11-01','employee_submitted',now())");
+    const approve=makeRes();await route(sr,'post','/supervisor/approve-timecard')({user:{id:1},body:{employee_id:4}},approve);
+    assert.equal(approve.statusCode,409,JSON.stringify(approve.body));assert.match(approve.body.error,/2026-10-29/);
+    const final=await finalizationState(app,4,past,{recurringConflictCheck:recurringPayrollReviewDays});
+    assert(final.blockers.some(b=>b.includes('2026-10-29')));
+    const pastOutputs=createPayrollRouter({...shared,recurringConflictCheck:recurringPayrollReviewDays});
+    for(const url of ['/payroll/export-current-period','/payroll/print-timecards']){
+      const blocked=makeRes();await route(pastOutputs,'get',url)({user:{id:1}},blocked);
+      assert.equal(blocked.statusCode,409,JSON.stringify(blocked.body));
+      assert.deepEqual(blocked.body.recurring_conflicts,[{employee_id:4,dates:['2026-10-29']}]);
+      assert(!blocked.body.rows);
+    }
+    // Restore the card to open, as staff would before correcting a signed card.
+    await owner.query(`UPDATE pay_period_approvals SET status='returned_to_employee',employee_signed_at=NULL WHERE employee_id=4;
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(4,'2026-10-29 08:00','2026-10-29 12:00','closed');`);
+    assert.deepEqual(await unresolvedRecurringDays(app,4,past),[]);
+    const correctedSignoff=makeRes();await route(er,'post','/submit-timecard')({user:{id:4}},correctedSignoff);
+    assert.equal(correctedSignoff.statusCode,200,JSON.stringify(correctedSignoff.body));
+    // Leave rescinded after the retry window must become unresolved again.
+    await recordReview(app,4,'2026-10-28','skipped','full_day_approved_leave');
+    await owner.query("UPDATE leave_entries SET status='voided' WHERE employee_id=4 AND leave_date='2026-10-28'");
+    assert.deepEqual(await unresolvedRecurringDays(app,4,past),['2026-10-28']);
+    await runRecurringGeneration(app,{enabled:true,log:{warn(){},info(){},error(){}},process:async()=>({state:'review',reason:'test only'})});
+    const reopened=await owner.query("SELECT state,reason FROM recurring_generation_reviews WHERE employee_id=4 AND work_date='2026-10-28'");
+    assert.deepEqual(reopened.rows,[{state:'review',reason:'outside_automatic_recovery_window'}]);
     console.log('Recurring generation repository-schema integration tests: PASS');
   }finally{if(liveApp)await liveApp.end();if(app)await app.end();await owner.end();}
 }

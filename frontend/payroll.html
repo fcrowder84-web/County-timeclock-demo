@@ -738,7 +738,7 @@
                                     ${status.text}
                                 </span>
                                 ${row.calculation_warning ? '<span class="status-pill status-bad" role="alert">Hours calculation needs review</span>' : ''}
-                                ${row.recurring_conflict_dates?.length ? `<span class="status-pill status-bad" role="alert">Scheduled time conflict: ${esc(row.recurring_conflict_dates.join(', '))}</span>` : ''}
+                                ${row.recurring_conflict_dates?.length ? `<span class="status-pill status-bad" role="alert">Scheduled time needs review: ${esc(row.recurring_conflict_dates.join(', '))}</span>` : ''}
                             </td>
 
                             <td>
@@ -830,7 +830,7 @@
                     </div>
                 </div>
 
-                ${data.recurring_conflict_dates?.length ? `<p role="alert" style="color:#a12626;font-weight:bold">Scheduled time conflict: ${esc(data.recurring_conflict_dates.join(', '))}. Hours are provisional; correct before paying.</p>` : ''}
+                ${data.recurring_conflict_dates?.length ? `<p role="alert" style="color:#a12626;font-weight:bold">Scheduled time needs review: ${esc(data.recurring_conflict_dates.join(', '))}. Hours are provisional; correct before paying.</p>` : ''}
                 ${TimecardSummaryUi.render(data.timecard_summary)}
 
                 <table>

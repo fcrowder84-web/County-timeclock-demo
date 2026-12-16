@@ -105,7 +105,7 @@ async function finalizationState(db,employeeId,period,{lock=false,recurringConfl
 
   if(recurringConflictCheck && !approval?.payroll_finalized_at){
     const dates=await recurringConflictCheck(db,employeeId,period);
-    if(dates.length)blockers.push('Scheduled time conflicts with approved leave or manual punches on '+dates.join(', ')+'. Correct the generated entries before finalization.');
+    if(dates.length)blockers.push('Scheduled time needs review on '+dates.join(', ')+'. Resolve missing scheduled workdays or correct conflicting entries before finalization.');
   }
 
   if(approval?.supervisor_approved_at){
@@ -124,7 +124,7 @@ async function assertRecurringOutputReady(db,employeeIds,period,check){
     if(dates.length)conflicts.push({employee_id:id,dates});
   }
   if(conflicts.length){
-    const error=new Error('Payroll output blocked: scheduled time conflicts with approved leave or manual punches. Correct affected timecards before printing or exporting.');
+    const error=new Error('Payroll output blocked: scheduled time is missing or conflicts with approved leave or manual punches. Resolve affected dates before printing or exporting.');
     error.statusCode=409;error.recurringConflicts=conflicts;throw error;
   }
 }
@@ -198,7 +198,7 @@ function createPayrollRouter({
         for(let offset=0;offset<visible.length;offset+=8){
           await Promise.all(visible.slice(offset,offset+8).map(async row=>{
             if(recurringConflictCheck){
-              row.recurring_conflict_dates=await recurringConflictCheck(pool,Number(row.id),period);
+              row.recurring_conflict_dates=await recurringConflictCheck(pool,Number(row.id),period,{includeFuture:false});
               if(row.recurring_conflict_dates.length)row.has_payroll_exception=true;
             }
             await decoratePayrollRow(row,async()=>{

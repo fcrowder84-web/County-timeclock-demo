@@ -74,7 +74,11 @@ async function runRecurringGeneration(pool,{enabled=generationEnabled(),process=
     AND (r.end_date IS NULL OR r.end_date>=d.day::date)
     AND EXTRACT(ISODOW FROM d.day)::smallint=ANY(r.days)
     AND NOT EXISTS (SELECT 1 FROM recurring_generation_days g WHERE g.employee_id=e.id AND g.work_date=d.day::date)
-    AND (d.day::date>=b.today-$1::int OR q.employee_id IS NULL)
+    AND (d.day::date>=b.today-$1::int OR q.employee_id IS NULL
+      OR (q.state='skipped' AND q.reason='full_day_approved_leave'
+        AND COALESCE((SELECT SUM(l.quarter_hours)*15 FROM leave_entries l
+          WHERE l.employee_id=e.id AND l.leave_date=d.day::date AND l.status='approved'),0)
+          < EXTRACT(EPOCH FROM (r.clock_out-r.clock_in))/60-r.lunch_minutes))
   ORDER BY q.last_attempt_at NULLS FIRST,outside_window,d.day,e.id
   LIMIT $2`,[LOOKBACK_DAYS,MAX_DAYS_PER_RUN]);
   const counts={enabled:true,processed:0,generated:0,review:0,blocked:0,skipped:0,retry:0,errors:0};

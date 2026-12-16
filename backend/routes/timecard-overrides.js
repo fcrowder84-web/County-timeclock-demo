@@ -1,9 +1,10 @@
 'use strict';
 
 const { loadExtraHoursSummary } = require('../lib/timecard-extra-approval');
+const {assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 
 function installTimecardOverrides(router, {
-  requireUser, requireAnyPermission, pool, audit, canAccessEmployee, getRequestedPayPeriod,
+  requireUser, requireAnyPermission, pool, audit, canAccessEmployee, getRequestedPayPeriod, recurringReviewCheck=null,
 }) {
   router.post('/supervisor/weekly-cap-extra', requireUser, requireAnyPermission('approve_timecard'), async(req,res) => {
     let client;
@@ -114,6 +115,7 @@ function installTimecardOverrides(router, {
         await client.query('ROLLBACK');
         return res.status(409).json({error:'Resolve open punches and pending leave, punch and lunch requests before approval'});
       }
+      await assertRecurringReadyForSignoff(recurringReviewCheck,client,employeeId,period);
       const {summary}=await loadExtraHoursSummary(client,employeeId,period);
       if (summary.period.cap_extra_invalid) {
         await client.query('ROLLBACK');

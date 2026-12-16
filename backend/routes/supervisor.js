@@ -2,7 +2,7 @@
 
 const express = require('express');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
-const {visibleRecurringConflictDays}=require('../lib/recurring-generation-conflicts');
+const {visibleRecurringConflictDays,assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 const { canEditPunch } = require('../lib/punch-edit-authority');
 const { summarizeTimecard } = require('../lib/timecard-summary');
 const { fetchWeeklyCapHistory } = require('../lib/weekly-cap-history');
@@ -43,6 +43,7 @@ function createSupervisorRouter({
   canAccessEmployee,
   getRequestedPayPeriod,
   userHasPermission,
+  recurringReviewCheck=null,
 }) {
   const router = express.Router();
 
@@ -697,7 +698,7 @@ function createSupervisorRouter({
           pay_period_start: period.pay_period_start,
           pay_period_end: period.pay_period_end,
           entries: entriesResult.rows,
-          recurring_conflict_dates: await visibleRecurringConflictDays(pool,employeeId,period,entriesResult.rows,leaveResult.rows),
+          recurring_conflict_dates: [...new Set([...await visibleRecurringConflictDays(pool,employeeId,period,entriesResult.rows,leaveResult.rows),...(recurringReviewCheck?await recurringReviewCheck(pool,employeeId,period,{includeFuture:false}):[])])].sort(),
           timecard_summary: summarizeTimecard({
             entries: entriesResult.rows,
             leaveEntries: leaveResult.rows,
@@ -795,6 +796,7 @@ function createSupervisorRouter({
           });
         }
 
+        await assertRecurringReadyForSignoff(recurringReviewCheck,client,employeeId,period);
         const { summary } = await loadExtraHoursSummary(client, employeeId, period);
         if (summary.period.cap_extra_invalid) {
           await client.query('ROLLBACK');

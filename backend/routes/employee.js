@@ -2,7 +2,7 @@
 
 const express = require('express');
 const {lockEmployeeMutation}=require('../lib/employee-mutation-lock');
-const {visibleRecurringConflictDays}=require('../lib/recurring-generation-conflicts');
+const {visibleRecurringConflictDays,assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 const { canEditPunch, hasPayrollOverride } = require('../lib/punch-edit-authority');
 const { summarizeTimecard } = require('../lib/timecard-summary');
 const { fetchWeeklyCapHistory } = require('../lib/weekly-cap-history');
@@ -38,7 +38,7 @@ async function approvalForTimestamp(db, employeeId, timestamp, lock = false) {
   );
 }
 
-function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, canAccessEmployee, getRequestedPayPeriod }) {
+function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, canAccessEmployee, getRequestedPayPeriod, recurringReviewCheck=null }) {
   const router = express.Router();
 
   router.post('/submit-timecard', requireUser, requireAnyPermission('submit_timecard'), async (req, res) => {
@@ -89,6 +89,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         });
       }
 
+      await assertRecurringReadyForSignoff(recurringReviewCheck,client,req.user.id,period);
       if (existing) {
         await client.query(
           `UPDATE pay_period_approvals
@@ -116,6 +117,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       return res.json({ message: 'Timecard submitted successfully' });
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
+      if(err.statusCode)return res.status(err.statusCode).json({error:err.message});
       console.error(err);
       return res.status(500).json({ error: 'Submit timecard error' });
     } finally {
@@ -284,7 +286,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         approval,
         can_edit_entries: canEditEntries,
         entries: entriesResult.rows,
-        recurring_conflict_dates: await visibleRecurringConflictDays(pool,req.user.id,period,entriesResult.rows,leaveResult.rows),
+        recurring_conflict_dates: [...new Set([...await visibleRecurringConflictDays(pool,req.user.id,period,entriesResult.rows,leaveResult.rows),...(recurringReviewCheck?await recurringReviewCheck(pool,req.user.id,period,{includeFuture:false}):[])])].sort(),
         leave_entries: leaveResult.rows,
         lunch_waivers: lunchWaiverResult.rows,
         lunch_requests: lunchRequestResult.rows,

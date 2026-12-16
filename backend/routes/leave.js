@@ -2,6 +2,7 @@
 
 const express = require('express');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
+const {assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 const {
   FLOATING_HOLIDAY_POLICY,
   getHolidayCalendar,
@@ -111,7 +112,7 @@ function validateFloatingHolidayRequest(dates) {
   }
 }
 
-function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getRequestedPayPeriod, userHasAnyPermission }) {
+function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getRequestedPayPeriod, userHasAnyPermission, recurringReviewCheck=null }) {
   const router = express.Router();
 
   function canManageOthers(user) {
@@ -823,6 +824,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         return res.status(400).json({ error: 'Clock out the employee before completing the timecard' });
       }
 
+      await assertRecurringReadyForSignoff(recurringReviewCheck,client,employeeId,period);
       const result = await client.query(
         `INSERT INTO pay_period_approvals(
            employee_id,pay_period_start,pay_period_end,employee_signed_at,status
