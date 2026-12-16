@@ -453,7 +453,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     await handlerFor(dayRouter,'post','/clock-in')(request,res);
     assert.strictEqual(res.statusCode,200);
     const inserted=dayQueries.find(({text})=>text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status)'));
-    assert.match(inserted.text,/VALUES\(\$1,\$2::timestamptz,'open'\)/);
+    assert.match(inserted.text,/VALUES\(\$1,\$2::timestamptz AT TIME ZONE 'America\/New_York','open'\)/);
     assert.strictEqual(inserted.args[1].toISOString(),'2026-10-18T04:01:00.000Z');
     assert(dayQueries.some(({text,args})=>text.includes('FROM pay_period_approvals')
       &&args[1] instanceof Date&&args[1].toISOString()===inserted.args[1].toISOString()),

@@ -11,7 +11,7 @@ function employedOn(e,day){
     ${day}<=COALESCE((${e}.access_removed_at AT TIME ZONE 'America/New_York')::date,${COUNTY_TODAY}))`;
 }
 function recurringRosterPredicate(e='e'){
-  return `EXISTS (SELECT 1 FROM generate_series($1::date::timestamp,$2::date::timestamp,interval '1 day') rd(day)
+  return `EXISTS (SELECT 1 FROM recurring_schedule_revisions sr WHERE sr.employee_id=${e}.id AND sr.effective_date<=$2::date) AND EXISTS (SELECT 1 FROM generate_series($1::date::timestamp,$2::date::timestamp,interval '1 day') rd(day)
     JOIN LATERAL (SELECT r.* FROM recurring_schedule_revisions r WHERE r.employee_id=${e}.id
       AND r.effective_date<=rd.day::date ORDER BY r.effective_date DESC,r.id DESC LIMIT 1) r ON TRUE
     WHERE r.state='active' AND (r.end_date IS NULL OR r.end_date>=rd.day::date)
@@ -36,7 +36,7 @@ async function conflictsByEmployee(db,ids,period){
 }
 function groupDates(rows){
   const map=new Map();
-  for(const r of rows){const id=Number(r.employee_id);if(!map.has(id))map.set(id,[]);map.get(id).push(r.work_date);}
+  for(const r of rows){const id=Number(r.employee_id);if(!map.has(id))map.set(id,[]);if(!map.get(id).includes(r.work_date))map.get(id).push(r.work_date);}
   return map;
 }
 async function recurringConflictDays(db,id,period){return (await conflictsByEmployee(db,[id],period)).get(Number(id))||[];}

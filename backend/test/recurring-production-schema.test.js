@@ -218,6 +218,7 @@ async function main(){
     const bulk=makeRes();await route(pastOutputs,'post','/payroll/finalize-pay-period')({user:{id:1}},bulk);
     assert.equal(bulk.statusCode,409,JSON.stringify(bulk.body));assert(bulk.body.blockers.some(b=>b.employee_id===5));
     // Explicit Eastern date prevents Sunday evening punches shifting weeks.
+    await owner.query("INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(6,'2026-11-16',NULL,'synthetic-test') ON CONFLICT(employee_id,effective_date) DO UPDATE SET weekly_hours_cap=NULL");
     const evening=await loadExtraHoursSummary(liveApp,6,period);
     assert.equal(evening.summary.weeks[0].total_worked_hours,4);
     assert.equal(evening.summary.weeks[1].total_worked_hours,4);
@@ -228,9 +229,10 @@ async function main(){
     await owner.query("INSERT INTO forced_lunch_setting_history(employee_id,effective_date,enabled,minutes) VALUES(2,'2026-11-20',true,90)");
     assert((await unresolvedRecurringDays(app,2,period)).includes('2026-11-20'));
     // Recovery cutoff: old dates must not generate, even when dispatched directly.
-    const expired=await processDay(app,5,'2026-10-29');
+    const expiredDay=(await owner.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date-32,'YYYY-MM-DD') AS day")).rows[0].day;
+    const expired=await processDay(app,5,expiredDay);
     assert.equal(expired.reason,'outside_automatic_recovery_window');
-    assert.equal(await findGeneration(app,5,'2026-10-29'),null);
+    assert.equal(await findGeneration(app,5,expiredDay),null);
     // A busy FK target cannot indefinitely stall the review write.
     const heldEmployee=await owner.connect();
     try{
