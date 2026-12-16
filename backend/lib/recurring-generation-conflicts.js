@@ -51,9 +51,9 @@ async function visibleRecurringConflictDays(db,id,period,entries,leaves){
   return [...new Set([...displayedRecurringConflictDays(entries,leaves),...await recurringConflictDays(db,id,period)])].sort();
 }
 function coverageNeedsReview(row){
-  // Explicit suppression is an audited exception. When ALL generated entries
-  // were removed, normal correction controls also serve as an audited override.
-  if(row.disposition==='suppressed'||(row.disposition==='generated'&&!row.live_generated))return false;
+  // Only explicit day suppression is an audited coverage exception. A void
+  // preserves the generation ledger but does not establish replacement pay.
+  if(row.disposition==='suppressed')return false;
   const net=Number(row.expected_minutes);
   if(!Number.isFinite(net)||net<=0)return true;
   const day=row.work_date;
@@ -68,8 +68,8 @@ function coverageNeedsReview(row){
   // Generated pay must still agree with the original revision, regardless of
   // later forced-lunch settings. A full audited day replacement is the way to
   // intentionally override remaining generated hours.
-  if(row.disposition==='generated')return work!==net;
-  return work+leave<net;
+  if(row.disposition==='generated'&&row.live_generated)return work!==net||leave>0;
+  return work+leave<net||(work>0&&leave>0&&work+leave>net);
 }
 async function coverageByEmployee(db,ids,period,{includeFuture=true,dates=null}={}){
   if(!ids.length)return new Map();
