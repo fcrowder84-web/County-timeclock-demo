@@ -26,6 +26,8 @@ function database(initial=[]){
       if(q==='ROLLBACK'){transaction=null;return {rows:[]};}
       assert(transaction,'all synchronization writes/reads must use the transaction client');
       const state=transaction;
+      if(q==='SELECT pg_advisory_xact_lock(84725,1)')return {rows:[]};
+      if(q.startsWith("SELECT id FROM employees WHERE (auth_source='portal'")&&q.endsWith('ORDER BY id FOR NO KEY UPDATE'))return {rows:state.employees.map(e=>({id:e.id})).sort((a,b)=>a.id-b.id)};
       if(q.includes('FROM departments')||q.startsWith('INSERT INTO departments'))return {rows:[{id:args[0]||10}]};
       if(q.startsWith('SELECT COUNT(*)'))return {rows:[{count:state.employees.filter(e=>e.active).length}]};
       if(q.includes('FROM employees WHERE portal_user_id=$1'))return {rows:state.employees.filter(e=>e.portal_user_id===args[0])};

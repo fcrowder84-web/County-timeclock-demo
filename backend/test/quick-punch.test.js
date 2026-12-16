@@ -423,6 +423,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
         }
         if(text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz')){
           assert.strictEqual(args[0],90,'clock-out must select today, not a historical open row');
+          assert.equal(args[2].toISOString(),'2026-10-18T04:01:00.000Z','clock-out uses captured post-lock instant');
           assert.match(text,/clock_in::date=\(\$3::timestamptz AT TIME ZONE 'America\/New_York'\)::date/);
           todayOpen=null;
           return {rows:[{id:90,employee_id:7,clock_in:'2026-10-18T00:01:00-04:00',clock_out:'2026-10-18T00:10:00-04:00'}]};

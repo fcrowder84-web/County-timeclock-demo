@@ -201,6 +201,9 @@ async function main(){
     await runRecurringGeneration(app,{enabled:true,log:{warn(){},info(){},error(){}},process:async()=>({state:'review',reason:'test only'})});
     const reopened=await owner.query("SELECT state,reason FROM recurring_generation_reviews WHERE employee_id=4 AND work_date='2026-10-28'");
     assert.deepEqual(reopened.rows,[{state:'review',reason:'outside_automatic_recovery_window'}]);
+    const cursor=await owner.query("SELECT to_char(next_date,'YYYY-MM-DD') AS next_date FROM recurring_generation_scan_cursor WHERE employee_id=4");
+    assert(cursor.rows[0]?.next_date>'2026-10-29','A fully recorded old chunk must advance');
+
     // Inactive employee with no other period records must remain in payroll.
     await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,active,is_active,access_removed_at)
       VALUES(5,'Test','Inactive Schedule',10,false,false,'2026-10-29 17:00-04'),
@@ -248,6 +251,13 @@ async function main(){
         canAccessEmployee:async(_user,id,_permissions,db)=>{assert(db,'scope check must use held client');return (await db.query('SELECT id FROM employees WHERE id=$1',[id])).rows.length>0;}});
       const responses=await Promise.all(['/payroll/export-current-period','/payroll/print-timecards'].map(async url=>{const r=makeRes();await route(scoped,'get',url)({user:{id:1}},r);return r;}));
       assert(responses.every(r=>r.statusCode===409),JSON.stringify(responses));
+      const signRouter=createEmployeeRouter({...shared,pool:one,getRequestedPayPeriod:async()=>{
+        await one.query('SELECT 1');return past;
+      },audit:async(_actor,_action,_type,_id,_details,db)=>{assert(db);await db.query('SELECT 1');}});
+      const sign=makeRes();
+      await route(signRouter,'post','/submit-timecard')({user:{id:5}},sign);
+      assert.equal(sign.statusCode,409,JSON.stringify(sign.body));
+      assert.match(sign.body.error,/2026-10-29/);
     }finally{await one.end();}
     // Cross-actor schedule saves need compatible key-share locks on actors.
     const future=(await owner.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date+21,'YYYY-MM-DD') AS day")).rows[0].day;

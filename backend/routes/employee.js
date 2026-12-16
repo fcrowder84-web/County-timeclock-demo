@@ -42,9 +42,10 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
   const router = express.Router();
 
   router.post('/submit-timecard', requireUser, requireAnyPermission('submit_timecard'), async (req, res) => {
-    const client = await pool.connect();
+    let client;
     try {
       const period = await getRequestedPayPeriod(req);
+      client = await pool.connect();
       await client.query('BEGIN');
       // Serialize signing with a normal clock-in for the same employee.
       await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [req.user.id]);
@@ -116,12 +117,12 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       await audit(req.user.id, 'submit_timecard', 'employee', req.user.id, period,client);
       return res.json({ message: 'Timecard submitted successfully' });
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if(client)await client.query('ROLLBACK').catch(() => {});
       if(err.statusCode)return res.status(err.statusCode).json({error:err.message});
       console.error(err);
       return res.status(500).json({ error: 'Submit timecard error' });
     } finally {
-      client.release();
+      if(client)client.release();
     }
   });
 
