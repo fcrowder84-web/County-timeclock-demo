@@ -398,7 +398,10 @@
         async function loadTimecards() {
             const response = await apiFetch(`${apiBase}/payroll/print-timecards`);
             const data = await response.json();
-            if(!response.ok)throw new Error(data.error||'Unable to load payroll timecards');
+            if(!response.ok){
+                const details=Array.isArray(data.recurring_conflicts)?data.recurring_conflicts.map(x=>'Employee #'+x.employee_id+': '+x.dates.join(', ')).join('; '):'';
+                throw new Error((data.error||'Unable to load payroll timecards')+(details?' — '+details:''));
+            }
             loadedPeriodStart = data.pay_period_start;
             const grouped = groupByEmployee(data.rows);
             const allLeaves = data.leave_entries || [];

@@ -19,7 +19,7 @@ function setup({ cap = 35, approval = null, openPunch = false, allowed = true } 
       if (sql.includes('SELECT weekly_hours_cap FROM employees')) return { rows: [{ weekly_hours_cap: cap }] };
       if (sql.includes('FROM pay_period_approvals')) return { rows: approval ? [approval] : [] };
       if (sql.includes('FROM time_entries') && sql.includes('clock_out IS NULL')) return { rows: openPunch ? [{ id: 1 }] : [] };
-      if (sql.includes('SELECT clock_in,clock_out,to_char(clock_in,')) return { rows: worked };
+      if (sql.includes('SELECT clock_in AT TIME ZONE ')) return { rows: worked };
       if (sql.includes('FROM leave_entries')) return { rows: [] };
       if (sql.includes('FROM time_change_requests')) return { rows: [] };
       if (sql.includes('FROM forced_lunch_waiver_requests')) return { rows: [] };

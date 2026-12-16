@@ -147,7 +147,7 @@ function createSupervisorRouter({
             pool.query(
               `SELECT employee_id,
                       to_char(clock_in::date,'YYYY-MM-DD') AS entry_date_iso,
-                      clock_in,clock_out,pending_clock_in,pending_clock_out
+                      clock_in AT TIME ZONE 'America/New_York' AS clock_in,clock_out AT TIME ZONE 'America/New_York' AS clock_out,pending_clock_in,pending_clock_out
                  FROM time_entries
                 WHERE employee_id=ANY($1::int[])
                   AND deleted_at IS NULL
@@ -598,7 +598,7 @@ function createSupervisorRouter({
           pool.query(
             `SELECT
                id,EXISTS (SELECT 1 FROM time_entry_audit tea WHERE tea.time_entry_id=time_entries.id) AS was_edited,
-               EXISTS (SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=time_entries.id) AS system_generated,clock_in,clock_out,pending_clock_in,pending_clock_out,
+               EXISTS (SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=time_entries.id) AS system_generated,clock_in AT TIME ZONE 'America/New_York' AS clock_in,clock_out AT TIME ZONE 'America/New_York' AS clock_out,pending_clock_in,pending_clock_out,
                to_char(clock_in,'YYYY-MM-DD') AS entry_date_iso,
                to_char(clock_in,'MM/DD/YYYY') AS entry_date,
                to_char(clock_in,'HH12:MI AM') AS clock_in_time,
@@ -608,9 +608,9 @@ function createSupervisorRouter({
                CASE WHEN clock_out IS NULL THEN NULL ELSE to_char(clock_out,'YYYY-MM-DD') END AS clock_out_date_iso,
                CASE WHEN pending_clock_in IS NULL THEN NULL ELSE to_char(pending_clock_in,'HH12:MI AM') END AS pending_clock_in_time,
                CASE WHEN pending_clock_out IS NULL THEN NULL ELSE to_char(pending_clock_out,'HH12:MI AM') END AS pending_clock_out_time,
-               CASE WHEN clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM (clock_out-clock_in))/3600)::numeric,2)
+               CASE WHEN clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM ((clock_out AT TIME ZONE 'America/New_York')-(clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
                     WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date
-                      THEN ROUND((EXTRACT(EPOCH FROM (NOW()-clock_in))/3600)::numeric,2)
+                      THEN ROUND((EXTRACT(EPOCH FROM (NOW()-(clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
                     ELSE NULL END AS hours_worked
              FROM time_entries
              WHERE employee_id=$1

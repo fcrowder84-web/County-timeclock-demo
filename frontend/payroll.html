@@ -1021,7 +1021,8 @@
             const response = await apiFetch(`${apiBase}/payroll/export-current-period`);
             if (!response.ok) {
                 const error = await response.json().catch(() => ({}));
-                throw new Error(error.error || "Unable to export payroll");
+                const details=Array.isArray(error.recurring_conflicts)?error.recurring_conflicts.map(x=>"Employee #"+x.employee_id+": "+x.dates.join(", ")).join("; "):"";
+                throw new Error((error.error || "Unable to export payroll")+(details?" — "+details:""));
             }
             const payload = await response.json();
             const rows = Array.isArray(payload?.rows) ? payload.rows : [];

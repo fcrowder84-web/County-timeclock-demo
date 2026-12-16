@@ -41,7 +41,7 @@ function edit(revisionId=null){
 function describe(r){return r.state+' · '+r.effective_date+(r.end_date?' to '+r.end_date:'')+' · '+r.days.map(d=>names[d-1]).join(', ')+' · '+r.clock_in+'–'+r.clock_out+' · lunch '+r.lunch_minutes+' min';}
 async function load(select){
  const d=await api('');employees=d.employees;revisions=d.revisions;latestRevisionIds=d.latest_revision_ids;today=d.today;
- $('generationStatus').textContent=d.generation_enabled?'Automatic daily generation is enabled.':'Automatic generation is disabled; previews and schedule management only.';
+ $('generationStatus').textContent=d.generation_enabled?'Automatic daily generation is enabled.':'Automatic generation is disabled. Schedule changes and payroll coverage checks remain active; unresolved dates can block sign-off, finalization, printing and export.';
  $('employee').replaceChildren();
  for(const e of employees){const opt=document.createElement('option');opt.value=e.id;opt.textContent=e.last_name+', '+e.first_name+(e.active&&e.is_active!==false?'':' (inactive)');$('employee').append(opt);}
  if(select&&employees.some(e=>String(e.id)===String(select)))$('employee').value=select;
@@ -84,7 +84,8 @@ $('showHistory').onclick=async()=>{try{
  $('historyPanel').hidden=false;
 }catch(e){status(e.message,true);}};
 const reasonLabels={
- intentionally_suppressed:'Intentionally skipped — no automatic generation',already_processed:'Previously generated — no regeneration',no_active_schedule:'No active schedule',not_scheduled:'Not a scheduled workday',inactive_employee:'Employee inactive',
+ coverage_changed:'Current generated/skipped coverage requires review',
+ intentionally_suppressed:'Intentionally skipped — no automatic generation',already_processed:'Previously generated — no regeneration',no_active_schedule:'No active schedule',not_scheduled:'Not a scheduled workday',inactive_employee:'Employee inactive',employment_gap_or_boundary:'Employment gap or transition day — review required',
  day_not_complete:'Day has not ended',timecard_locked:'Timecard signed, approved or finalized',
  existing_or_voided_entry:'Existing or previously voided entry',pending_request:'Pending correction or lunch request',
  pending_leave:'Pending leave',county_holiday_calendar_missing:'County holiday calendar not configured for year',
@@ -113,6 +114,20 @@ $('skipDay').onclick=async()=>{
   await api('/'+encodeURIComponent(id)+'/suppress',{method:'POST',body:JSON.stringify({work_date:day,reason})});
   $('skipReason').value='';$('generationResults').replaceChildren();status('Date skipped. No punches changed.');
  }catch(e){status(e.message,true);}finally{$('skipDay').disabled=false;}
+};
+$('acknowledgeDay').onclick=async()=>{
+ const id=$('employee').value,day=$('skipDate').value,reason=$('skipReason').value.trim();
+ if(!id||!day||!reason)return status('Select an employee, date and reason.',true);
+ $('acknowledgeDay').disabled=true;
+ try{
+  const facts=await api('/'+encodeURIComponent(id)+'/coverage?'+new URLSearchParams({work_date:day}));
+  if(facts.live_generated)return status('Correct or void remaining generated punches before acknowledging this date.',true);
+  const hours=n=>(Number(n)/60).toFixed(2);
+  const warning=(facts.dst_uncertain?' Eastern daylight saving time is ambiguous; verify the actual payroll hours.':'')+(facts.employment_uncertain?' Employment transition/gap requires verification.':'');
+  if(!confirm('Acknowledge '+day+' for employee #'+id+'? Expected '+hours(facts.expected_minutes)+'h; calculated work '+hours(facts.worked_minutes)+'h; approved leave '+hours(facts.approved_leave_minutes)+'h. '+warning+' Only these current facts are acknowledged. No punches are changed.'))return;
+  await api('/'+encodeURIComponent(id)+'/acknowledge',{method:'POST',body:JSON.stringify({work_date:day,reason,facts_token:facts.facts_token})});
+  $('skipReason').value='';$('generationResults').replaceChildren();status('Current coverage acknowledged. No punches changed.');
+ }catch(e){status(e.message,true);}finally{$('acknowledgeDay').disabled=false;}
 };
 $('loadReview').onclick=async()=>{
  const id=$('employee').value;

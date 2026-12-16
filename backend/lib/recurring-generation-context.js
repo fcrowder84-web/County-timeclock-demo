@@ -8,6 +8,10 @@ async function loadDayPlan(client,employee,day,asOf){
   const id=employee.id,args=[id,day];
   const prior=await findGeneration(client,id,day);
   if(prior)return {work_date:day,revision_id:prior.revision_id,state:'blocked',reason:prior.disposition==='suppressed'?'intentionally_suppressed':'already_processed'};
+  const employment=(await client.query(`SELECT 1 FROM recurring_employment_gaps
+    WHERE employee_id=$1 AND (start_date IS NULL OR start_date<=$2::date)
+    AND (end_date IS NULL OR end_date>=$2::date) LIMIT 1`,args)).rows;
+  if(employment.length)return {work_date:day,state:'review',reason:'employment_gap_or_boundary'};
   const revisions=(await client.query(`SELECT ${projection} FROM recurring_schedule_revisions r WHERE r.employee_id=$1 AND r.effective_date<=$2::date ORDER BY r.id DESC`,args)).rows;
   const approvals=(await client.query(`SELECT status,employee_signed_at,supervisor_approved_at,payroll_finalized_at FROM pay_period_approvals WHERE employee_id=$1 AND $2::date BETWEEN pay_period_start AND pay_period_end`,args)).rows;
   const entries=(await client.query(`SELECT id FROM time_entries WHERE employee_id=$1 AND clock_in<($2::date+INTERVAL '1 day')

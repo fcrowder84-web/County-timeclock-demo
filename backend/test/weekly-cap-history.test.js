@@ -37,7 +37,8 @@ function fakeDatabase(initialEmployees=[],{currentDate='2026-10-07',anchorDate='
           if(q==='BEGIN'){transaction=structuredClone(committed);return {rows:[]};}
           if(q==='COMMIT'){committed=transaction;transaction=null;return {rows:[]};}
           if(q==='ROLLBACK'){transaction=null;return {rows:[]};}
-          if(q==='SELECT pg_advisory_xact_lock(84725,1)')return {rows:[]};
+          if(q.startsWith('SET LOCAL '))return {rows:[]};
+      if(q==='SELECT pg_try_advisory_xact_lock(84725,1) AS acquired')return {rows:[{acquired:true}]};
           const state=transaction||committed;
           if(q.includes('FROM settings')) return {rows:[{anchor_date_iso:anchorDate,period_days:14,
             current_date_iso:args[0] ? args[0].slice(0,10) : currentDate}]};

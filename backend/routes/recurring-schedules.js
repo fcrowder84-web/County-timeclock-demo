@@ -3,13 +3,29 @@ const express = require('express');
 const {validateSchedule} = require('../lib/recurring-schedules');
 const {enumerateDays,selectedRevision} = require('../lib/recurring-generation-plan');
 const {projection,loadDayPlan} = require('../lib/recurring-generation-context');
-const {recurringReviewDaysByEmployee}=require('../lib/recurring-generation-conflicts');
+const {recurringReviewDaysByEmployee,loadCoverageRows,coverageTotals,coverageNeedsReview}=require('../lib/recurring-generation-conflicts');
 const {generationEnabled} = require('../lib/recurring-generation-job');
 
 function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,canAccessEmployee}) {
   const router=express.Router();
   const gate=[requireUser,requireAnyPermission('app_admin')];
-  const scope=async(user,id)=>canAccessEmployee(user,id,['app_admin']);
+  const scope=async(user,id,db=pool)=>canAccessEmployee(user,id,['app_admin'],db);
+  // Authorization and data must come from one consistent snapshot. Do not
+  // borrow another pool connection while holding the snapshot.
+  async function scopedRead(user,read){
+    const db=await pool.connect();
+    try{
+      await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      await db.query("SET LOCAL statement_timeout='5s'");
+      const value=await read(db);
+      await db.query('COMMIT');
+      return value;
+    }catch(err){await db.query('ROLLBACK').catch(()=>{});throw err;}
+    finally{db.release();}
+  }
+  async function requireScope(user,id,db){
+    if(!await scope(user,id,db))throw Object.assign(new Error('Access denied'),{statusCode:403});
+  }
   function employeeId(value) {
     const n=Number(value);
     if(!Number.isSafeInteger(n)||n<=0||n>2147483647){const e=new Error('Invalid employee');e.statusCode=400;throw e;}
@@ -21,17 +37,18 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
   }
   router.get('/admin/recurring-schedules',...gate,async(req,res)=>{
     try {
-      const result=await pool.query(`SELECT e.id,e.first_name,e.last_name,e.active,e.is_active
+      const payload=await scopedRead(req.user,async db=>{
+      const result=await db.query(`SELECT e.id,e.first_name,e.last_name,e.active,e.is_active
         FROM employees e WHERE e.active=TRUE OR EXISTS
         (SELECT 1 FROM recurring_schedule_revisions r WHERE r.employee_id=e.id)
         ORDER BY e.last_name,e.first_name,e.id`);
       const employees=[];
-      for(const e of result.rows)if(await scope(req.user,e.id))employees.push(e);
+      for(const e of result.rows)if(await scope(req.user,e.id,db))employees.push(e);
       const ids=employees.map(e=>e.id);
-      const revisions=await pool.query(`SELECT ${projection}
+      const revisions=await db.query(`SELECT ${projection}
         FROM recurring_schedule_revisions r WHERE r.employee_id=ANY($1::int[])
         ORDER BY r.employee_id,r.effective_date DESC,r.id DESC`,[ids]);
-      const date=await pool.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date,'YYYY-MM-DD') AS today");
+      const date=await db.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date,'YYYY-MM-DD') AS today");
       const today=date.rows[0].today;
       const latest_revision_ids={};
       const visible=[];
@@ -44,31 +61,40 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
         const futureDates=[...new Set(rows.filter(r=>r.effective_date>today).map(r=>r.effective_date))].sort();
         for(const day of futureDates)visible.push({...selectedRevision(rows,day),timeline:'pending'});
       }
-      return res.json({employees,revisions:visible,latest_revision_ids,today,generation_enabled:generationEnabled()});
+      return {employees,revisions:visible,latest_revision_ids,today,generation_enabled:generationEnabled()};
+      });
+      return res.json(payload);
     }catch(err){return fail(res,err);}
   });
   router.get('/admin/recurring-schedules/:employeeId/review',...gate,async(req,res)=>{
     try{
       const id=employeeId(req.params.employeeId);
-      if(!await scope(req.user,id))return res.status(403).json({error:'Access denied'});
-      const result=await pool.query(`SELECT to_char(q.work_date,'YYYY-MM-DD') AS work_date,q.state,q.reason,q.first_attempt_at,q.last_attempt_at
+      const rows=await scopedRead(req.user,async db=>{
+      await requireScope(req.user,id,db);
+      const result=await db.query(`SELECT to_char(q.work_date,'YYYY-MM-DD') AS work_date,q.state,q.reason,q.first_attempt_at,q.last_attempt_at
         FROM recurring_generation_reviews q
         WHERE q.employee_id=$1 AND q.state IN ('review','blocked','retry','error')
         AND NOT EXISTS(SELECT 1 FROM recurring_generation_days g WHERE g.employee_id=q.employee_id AND g.work_date=q.work_date)
-        ORDER BY q.work_date DESC`,[id]);
-      if(!result.rows.length)return res.json([]);
+        UNION ALL SELECT to_char(g.work_date,'YYYY-MM-DD'),'review','coverage_changed',g.created_at,g.created_at
+        FROM recurring_generation_days g WHERE g.employee_id=$1
+        ORDER BY work_date DESC`,[id]);
+      if(!result.rows.length)return [];
       const days=result.rows.map(r=>r.work_date);
-      const actionable=await recurringReviewDaysByEmployee(pool,[id],{pay_period_start:days.at(-1),pay_period_end:days[0]},{dates:days,includeFuture:false});
+      const actionable=await recurringReviewDaysByEmployee(db,[id],{pay_period_start:days.at(-1),pay_period_end:days[0]},{dates:days,includeFuture:false});
       const missing=new Set(actionable.get(id)||[]);
-      return res.json(result.rows.filter(r=>missing.has(r.work_date)));
+      return result.rows.filter(r=>missing.has(r.work_date));
+      });
+      return res.json(rows);
     }catch(err){return fail(res,err);}
   });
   router.get('/admin/recurring-schedules/:employeeId/history',...gate,async(req,res)=>{
     try {
       const id=employeeId(req.params.employeeId);
-      if(!await scope(req.user,id))return res.status(403).json({error:'Access denied'});
-      const result=await pool.query(`SELECT ${projection} FROM recurring_schedule_revisions r WHERE r.employee_id=$1 ORDER BY r.id DESC`,[id]);
-      return res.json(result.rows);
+      const rows=await scopedRead(req.user,async db=>{
+        await requireScope(req.user,id,db);
+        return (await db.query(`SELECT ${projection} FROM recurring_schedule_revisions r WHERE r.employee_id=$1 ORDER BY r.id DESC`,[id])).rows;
+      });
+      return res.json(rows);
     }catch(err){return fail(res,err);}
   });
   router.get('/admin/recurring-schedules/:employeeId/preview',...gate,async(req,res)=>{
@@ -80,6 +106,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       client=await pool.connect();
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       await client.query("SET LOCAL TIME ZONE 'America/New_York'");
+      await requireScope(req.user,id,client);
       const emp=await client.query('SELECT id,department_id,active,is_active FROM employees WHERE id=$1',[id]);
       const employee=emp.rows[0];
       if(!employee)throw Object.assign(new Error('Employee not found'),{statusCode:404});
@@ -92,7 +119,22 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
     }catch(err){if(client)await client.query('ROLLBACK').catch(()=>{});return fail(res,err);}
     finally{if(client)client.release();}
   });
-  router.post('/admin/recurring-schedules/:employeeId/suppress',...gate,async(req,res)=>{
+  router.get('/admin/recurring-schedules/:employeeId/coverage',...gate,async(req,res)=>{
+    try{
+      const id=employeeId(req.params.employeeId),day=req.query.work_date;
+      enumerateDays(day,day,1);
+      const result=await scopedRead(req.user,async db=>{
+        await requireScope(req.user,id,db);
+        const [r]=await loadCoverageRows(db,[id],{pay_period_start:day,pay_period_end:day});
+        if(!r)throw Object.assign(new Error('No scheduled workday on this date'),{statusCode:409});
+        return {...coverageTotals(r),facts_token:r.facts_token,needs_review:coverageNeedsReview(r),live_generated:r.live_generated,
+          dst_uncertain:r.dst_uncertain,employment_uncertain:r.employment_uncertain};
+      });
+      return res.json(result);
+    }catch(err){return fail(res,err);}
+  });
+  async function resolveDay(req,res,{acknowledge=false}={}){
+
     let client;
     try {
       const id=employeeId(req.params.employeeId);
@@ -105,20 +147,39 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       await client.query('BEGIN');
       const employee=(await client.query('SELECT id,department_id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[id])).rows[0];
       if(!employee || (req.user.app_admin_scope!=='all' && !(Number(req.user.department_id)>0 && Number(req.user.department_id)===Number(employee.department_id))))throw Object.assign(new Error('Access denied'),{statusCode:403});
+      const period={pay_period_start:day,pay_period_end:day};
+      const [before]=await loadCoverageRows(client,[id],period);
+      if(!before)throw Object.assign(new Error('No scheduled workday on this date'),{statusCode:409});
+      if(acknowledge&&(req.body?.facts_token!==before.facts_token||before.live_generated))
+        throw Object.assign(new Error('Day changed or has live generated punches; reload and correct before acknowledging'),{statusCode:409});
       const revision=selectedRevision((await client.query(`SELECT ${projection} FROM recurring_schedule_revisions r WHERE r.employee_id=$1 AND r.effective_date<=$2::date`,[id,day])).rows,day);
-      if(!revision||revision.state!=='active'||(revision.end_date&&day>revision.end_date)||!revision.days.includes(new Date(day+'T12:00:00Z').getUTCDay()||7))throw Object.assign(new Error('No active scheduled workday on this date'),{statusCode:409});
+      if(!acknowledge&&(!revision||revision.state!=='active'||(revision.end_date&&day>revision.end_date)||!revision.days.includes(new Date(day+'T12:00:00Z').getUTCDay()||7)))throw Object.assign(new Error('No active scheduled workday on this date'),{statusCode:409});
       const approval=await client.query(`SELECT 1 FROM pay_period_approvals WHERE employee_id=$1 AND $2::date BETWEEN pay_period_start AND pay_period_end AND (payroll_finalized_at IS NOT NULL OR supervisor_approved_at IS NOT NULL OR employee_signed_at IS NOT NULL OR status NOT IN ('open','returned_to_employee')) LIMIT 1`,[id,day]);
       if(approval.rows.length)throw Object.assign(new Error('Timecard is locked'),{statusCode:409});
       const reserved=await client.query(`INSERT INTO recurring_generation_days(employee_id,work_date,revision_id,disposition)
-        VALUES($1,$2::date,$3,'suppressed') ON CONFLICT(employee_id,work_date) DO NOTHING RETURNING id::text AS id`,[id,day,revision.id]);
-      if(!reserved.rows.length)throw Object.assign(new Error('Date already processed; use existing timecard correction controls if entries were generated'),{statusCode:409});
+        VALUES($1,$2::date,$3,'suppressed') ON CONFLICT(employee_id,work_date) DO NOTHING RETURNING id::text AS id`,[id,day,before.revision_id]);
+      if(!reserved.rows.length&&!acknowledge)throw Object.assign(new Error('Date already processed; use existing timecard correction controls if entries were generated'),{statusCode:409});
+      // Even a pre-generation skip acknowledges only the current coverage.
+      // Later work or leave changes will invalidate the acknowledgement.
+      const [after]=await loadCoverageRows(client,[id],period);
+      if(!after||after.live_generated)throw Object.assign(new Error('Correct remaining generated punches first'),{statusCode:409});
+      // Simple skip must not approve questionable paid work/leave. Use the
+      // explicit reviewed-hours acknowledgement for anything already paid.
+      const totals=coverageTotals(after);
+      if(!acknowledge&&(totals.worked_minutes||totals.approved_leave_minutes||after.dst_uncertain))
+        throw Object.assign(new Error('Existing work or leave requires a reviewed coverage acknowledgement'),{statusCode:409});
+      const recorded=await client.query(`INSERT INTO recurring_coverage_acknowledgments(employee_id,work_date,actor_employee_id,facts,reason)
+        VALUES($1,$2::date,$3,$4,$5) RETURNING id::text AS id`,[id,day,req.user.id,after.facts,reason]);
       await client.query(`INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details)
-        VALUES($1,'recurring_generation_suppressed','employee',$2,$3)`,[req.user.id,String(id),{work_date:day,revision_id:revision.id,reason,ledger_id:reserved.rows[0].id}]);
+        VALUES($1,$2,'employee',$3,$4)`,[req.user.id,acknowledge?'recurring_coverage_acknowledged':'recurring_generation_suppressed',String(id),
+        {work_date:day,revision_id:before.revision_id,reason,ledger_id:reserved.rows[0]?.id||null,acknowledgment_id:recorded.rows[0].id,...totals,dst_uncertain:after.dst_uncertain}]);
       await client.query('COMMIT');
-      return res.status(201).json({work_date:day,disposition:'suppressed'});
+      return res.status(201).json({work_date:day,disposition:after.disposition,acknowledged:true});
     }catch(err){if(client)await client.query('ROLLBACK').catch(()=>{});return fail(res,err);}
     finally{if(client)client.release();}
-  });
+  }
+  router.post('/admin/recurring-schedules/:employeeId/suppress',...gate,(req,res)=>resolveDay(req,res));
+  router.post('/admin/recurring-schedules/:employeeId/acknowledge',...gate,(req,res)=>resolveDay(req,res,{acknowledge:true}));
   router.post('/admin/recurring-schedules/:employeeId',...gate,async(req,res)=>{
     let client;
     try{

@@ -187,7 +187,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       const text = compact(sql);
       if (text.includes('FROM pay_period_approvals')) return { rows: [] };
       if (text.startsWith('SELECT id,clock_in,pending_clock_out')) return { rows: [{ id: 77, clock_in: '2026-08-19T12:00:00Z', pending_clock_out: '2026-08-19T17:00:00Z' }] };
-      if (text.startsWith('SELECT clock_in,clock_out,to_char(clock_in,')) return { rows: [] };
+      if (text.startsWith('SELECT clock_in AT TIME ZONE ')) return { rows: [] };
       throw new Error(`unexpected stale query: ${text}`);
     },
     connect: async () => { throw new Error('connect not expected'); },
@@ -383,6 +383,26 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   },res);
   assert.strictEqual(res.statusCode,409);
   assert.match(res.body.error,/second open entry/);
+
+  // Supervisor override can finalize without an employee signature. Self
+  // void still must be denied before writing a punch or audit record.
+  {
+    const queries=[];
+    const finalizedClient={async query(sql){
+      const text=compact(sql);queries.push(text);
+      if(text==='BEGIN'||text==='ROLLBACK')return {rows:[]};
+      if(text.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries'))return {rows:[{id:7}]};
+      if(text.startsWith('SELECT * FROM time_entries'))return {rows:[{id:35,employee_id:7,clock_in:'2026-10-18T08:00:00-04:00',clock_out:'2026-10-18T12:00:00-04:00',status:'closed'}]};
+      if(text.includes('FROM pay_period_approvals'))return {rows:[{status:'payroll_finalized',employee_signed_at:null,supervisor_approved_at:'2026-10-19',payroll_finalized_at:'2026-10-20'}]};
+      throw new Error('Unexpected finalized-card mutation: '+text);
+    },release(){}};
+    const finalizedRouter=createQuickPunchRouter({requireUser:noop,requireAnyPermission:allow,pool:{connect:async()=>finalizedClient},audit:async()=>{throw Error('must not audit a denied mutation');}});
+    const denied=makeRes();
+    await handlerFor(finalizedRouter,'post','/delete-punch')({user:{id:7,permissions:['void_own_unapproved_punch']},body:{time_entry_id:35,punch_kind:'out',reason:'test'}},denied);
+    assert.equal(denied.statusCode,409);
+    assert(queries.includes('ROLLBACK'));
+    assert(!queries.some(q=>/^(UPDATE|INSERT|DELETE)/.test(q)));
+  }
 
   // Two older missing days remain visible, while today's state alone permits
   // a new in/out pair. The database query itself enforces the Eastern date.

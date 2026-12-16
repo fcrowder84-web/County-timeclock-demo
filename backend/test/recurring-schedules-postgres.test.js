@@ -28,8 +28,8 @@ async function main(){
       ALTER TABLE employees ADD COLUMN weekly_hours_cap numeric, ADD COLUMN access_removed_at timestamptz;
       CREATE TABLE timeclock_audit_log(id serial PRIMARY KEY,actor_employee_id integer,action text,target_type text,target_id text,details jsonb);
       CREATE TABLE pay_period_approvals(employee_id integer,pay_period_start date,pay_period_end date,status text,employee_signed_at timestamptz,supervisor_approved_at timestamptz,payroll_finalized_at timestamptz);
-      CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamptz,clock_out timestamptz,deleted_at timestamptz,notes text,status text,deleted_by_employee_id integer,deletion_reason text);
-      CREATE TABLE time_entry_audit(time_entry_id integer,changed_by_employee_id integer,old_clock_in timestamptz,old_clock_out timestamptz,new_clock_in timestamptz,new_clock_out timestamptz,reason text);
+      CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamp,clock_out timestamp,deleted_at timestamptz,notes text,status text,deleted_by_employee_id integer,deletion_reason text);
+      CREATE TABLE time_entry_audit(time_entry_id integer,changed_by_employee_id integer,old_clock_in timestamp,old_clock_out timestamp,new_clock_in timestamp,new_clock_out timestamp,reason text);
       CREATE TABLE leave_entries(employee_id integer,leave_date date,status text,quarter_hours integer,leave_type text DEFAULT 'vacation');
       CREATE TABLE time_change_requests(id serial PRIMARY KEY,employee_id integer,time_entry_id integer,status text,requested_clock_in timestamptz,requested_clock_out timestamptz);
       CREATE TABLE forced_lunch_waiver_requests(employee_id integer,work_date date,status text);
@@ -60,7 +60,7 @@ async function main(){
       pool:appPool,
       requireUser:(req,res,next)=>{req.user=admins[req.headers['x-test-user']];return req.user?next():res.sendStatus(401);},
       requireAnyPermission:key=>(req,res,next)=>userHasPermission(req.user,key)?next():res.sendStatus(403),
-      canAccessEmployee:async(user,id)=>{const r=await appPool.query('SELECT department_id FROM employees WHERE id=$1',[id]);return r.rows.length>0&&canManageTeamStructureScope(user,r.rows[0].department_id);}
+      canAccessEmployee:async(user,id,_permissions,db=appPool)=>{const r=await db.query('SELECT department_id FROM employees WHERE id=$1',[id]);return r.rows.length>0&&canManageTeamStructureScope(user,r.rows[0].department_id);}
     }));
     server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
     const base='http://127.0.0.1:'+server.address().port+'/admin/recurring-schedules';

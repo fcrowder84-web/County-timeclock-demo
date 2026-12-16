@@ -243,13 +243,13 @@ function createPayrollRouter({
              EXISTS(SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=te.id) AS system_generated,
              to_char(te.clock_in,'MM/DD/YYYY') AS work_date,
              to_char(te.clock_in,'YYYY-MM-DD') AS work_date_iso,
-             te.clock_in AS clock_in_raw,
-             te.clock_out AS clock_out_raw,
+             te.clock_in AT TIME ZONE 'America/New_York' AS clock_in_raw,
+             te.clock_out AT TIME ZONE 'America/New_York' AS clock_out_raw,
              to_char(te.clock_in,'HH12:MI AM') AS clock_in,
              CASE WHEN te.clock_out IS NULL THEN '' ELSE to_char(te.clock_out,'HH12:MI AM') END AS clock_out,
-             CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM (te.clock_out-te.clock_in))/3600)::numeric,2)
+             CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM ((te.clock_out AT TIME ZONE 'America/New_York')-(te.clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
                   WHEN te.clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date
-                    THEN ROUND((EXTRACT(EPOCH FROM (NOW()-te.clock_in))/3600)::numeric,2)
+                    THEN ROUND((EXTRACT(EPOCH FROM (NOW()-(te.clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
                   ELSE NULL END AS hours_worked,
              COALESCE(lunch_setting.enabled,FALSE) AS forced_lunch_enabled,
              COALESCE(lunch_setting.minutes,0) AS forced_lunch_minutes,
@@ -369,8 +369,9 @@ function createPayrollRouter({
           });
         }
 
-        const invalidExtras=employeeIds.filter(id=>summaries[id]?.period.cap_extra_invalid);
-        if(invalidExtras.length)throw Object.assign(new Error('Payroll output blocked: approved extra hours exceed cap-disallowed work for employee IDs '+invalidExtras.join(', ')),{statusCode:409});
+        const invalidExtras=employeeIds.filter(id=>summaries[id]?.period.cap_extra_invalid).map(id=>
+          'Employee #'+id+' (week '+summaries[id].weeks.filter(w=>w.cap_extra_invalid).map(w=>w.week_number).join(', ')+')');
+        if(invalidExtras.length)throw Object.assign(new Error('Payroll output blocked: approved extra hours exceed cap-disallowed work: '+invalidExtras.join('; ')),{statusCode:409});
         if(client)await client.query('COMMIT');
         return res.json({
           pay_period_start:period.pay_period_start,
@@ -416,13 +417,13 @@ function createPayrollRouter({
              EXISTS(SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=te.id) AS system_generated,
              to_char(te.clock_in,'MM/DD/YYYY') AS work_date,
              to_char(te.clock_in,'YYYY-MM-DD') AS work_date_iso,
-             te.clock_in AS clock_in_raw,
-             te.clock_out AS clock_out_raw,
+             te.clock_in AT TIME ZONE 'America/New_York' AS clock_in_raw,
+             te.clock_out AT TIME ZONE 'America/New_York' AS clock_out_raw,
              to_char(te.clock_in,'HH12:MI AM') AS clock_in,
              CASE WHEN te.clock_out IS NULL THEN '' ELSE to_char(te.clock_out,'HH12:MI AM') END AS clock_out,
-             CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM (te.clock_out-te.clock_in))/3600)::numeric,2)
+             CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM ((te.clock_out AT TIME ZONE 'America/New_York')-(te.clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
                   WHEN te.clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date
-                    THEN ROUND((EXTRACT(EPOCH FROM (NOW()-te.clock_in))/3600)::numeric,2)
+                    THEN ROUND((EXTRACT(EPOCH FROM (NOW()-(te.clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
                   ELSE NULL END AS hours_worked,
              COALESCE(lunch_setting.enabled,FALSE) AS forced_lunch_enabled,
              COALESCE(lunch_setting.minutes,0) AS forced_lunch_minutes,
@@ -538,8 +539,9 @@ function createPayrollRouter({
           });
         }
 
-        const invalidExtras=employeeIds.filter(id=>summaries[id]?.period.cap_extra_invalid);
-        if(invalidExtras.length)throw Object.assign(new Error('Payroll output blocked: approved extra hours exceed cap-disallowed work for employee IDs '+invalidExtras.join(', ')),{statusCode:409});
+        const invalidExtras=employeeIds.filter(id=>summaries[id]?.period.cap_extra_invalid).map(id=>
+          'Employee #'+id+' (week '+summaries[id].weeks.filter(w=>w.cap_extra_invalid).map(w=>w.week_number).join(', ')+')');
+        if(invalidExtras.length)throw Object.assign(new Error('Payroll output blocked: approved extra hours exceed cap-disallowed work: '+invalidExtras.join('; ')),{statusCode:409});
         if(client)await client.query('COMMIT');
         return res.json({
           pay_period_start:period.pay_period_start,

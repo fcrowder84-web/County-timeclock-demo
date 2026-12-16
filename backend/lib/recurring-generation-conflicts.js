@@ -7,8 +7,11 @@ const {summarizeTimecard}=require('./timecard-summary');
 // date was recorded, hold completed days for explicit staff review.
 const COUNTY_TODAY="(clock_timestamp() AT TIME ZONE 'America/New_York')::date";
 function employedOn(e,day){
-  return `((${e}.active=TRUE AND ${e}.is_active IS NOT FALSE) OR
-    ${day}<=COALESCE((${e}.access_removed_at AT TIME ZONE 'America/New_York')::date,${COUNTY_TODAY}))`;
+  return `(((${e}.active=TRUE AND ${e}.is_active IS NOT FALSE) OR
+    ${day}<=COALESCE((${e}.access_removed_at AT TIME ZONE 'America/New_York')::date,${COUNTY_TODAY}))
+    AND NOT EXISTS(SELECT 1 FROM recurring_employment_gaps gap
+      WHERE gap.employee_id=${e}.id AND gap.start_date<${day}
+      AND (gap.end_date IS NULL OR gap.end_date>${day})))`;
 }
 function recurringRosterPredicate(e='e'){
   return `EXISTS (SELECT 1 FROM recurring_schedule_revisions sr WHERE sr.employee_id=${e}.id AND sr.effective_date<=$2::date) AND EXISTS (SELECT 1 FROM generate_series($1::date::timestamp,$2::date::timestamp,interval '1 day') rd(day)
@@ -50,31 +53,30 @@ async function visibleRecurringConflictDays(db,id,period,entries,leaves){
   if(!entries.some(r=>r.system_generated))return [];
   return [...new Set([...displayedRecurringConflictDays(entries,leaves),...await recurringConflictDays(db,id,period)])].sort();
 }
-function coverageNeedsReview(row){
-  // Only explicit day suppression is an audited coverage exception. A void
-  // preserves the generation ledger but does not establish replacement pay.
-  if(row.disposition==='suppressed')return false;
-  const net=Number(row.expected_minutes);
-  if(!Number.isFinite(net)||net<=0)return true;
-  const day=row.work_date;
-  const leave=Number(row.approved_leave_minutes||0);
-  // A calendar date alone is never proof of holiday entitlement/payment.
-  // Staff must enter approved holiday credit or document the exception.
-  if(findFixedHoliday(day)&&row.disposition!=='generated')return Number(row.approved_holiday_minutes||0)<net;
-  const summary=summarizeTimecard({payPeriodStart:day,entries:row.entries||[],
-    forcedLunchSettings:[{effective_date_iso:day,enabled:row.lunch_enabled===true,minutes:Number(row.lunch_minutes||0)}],
-    lunchWaivers:row.lunch_waived?[{work_date_iso:day,active:true}]:[]});
-  const work=Math.round((summary.days[0]?.total_worked_hours||0)*60);
-  // Generated pay must still agree with the original revision, regardless of
-  // later forced-lunch settings. A full audited day replacement is the way to
-  // intentionally override remaining generated hours.
-  if(row.disposition==='generated'&&row.live_generated)return work!==net||leave>0;
-  return work+leave<net||(work>0&&leave>0&&work+leave>net);
+function coverageTotals(row){
+  const summary=summarizeTimecard({payPeriodStart:row.work_date,entries:row.entries||[],
+    forcedLunchSettings:[{effective_date_iso:row.work_date,enabled:row.lunch_enabled===true,minutes:Number(row.lunch_minutes||0)}],
+    lunchWaivers:row.lunch_waived?[{work_date_iso:row.work_date,active:true}]:[]});
+  return {expected_minutes:Number(row.expected_minutes),worked_minutes:Math.round((summary.days[0]?.total_worked_hours||0)*60),
+    approved_leave_minutes:Number(row.approved_leave_minutes||0),holiday_minutes:Number(row.approved_holiday_minutes||0)};
 }
-async function coverageByEmployee(db,ids,period,{includeFuture=true,dates=null}={}){
-  if(!ids.length)return new Map();
+function coverageNeedsReview(row){
+  const {expected_minutes:net,worked_minutes:work,approved_leave_minutes:leave,holiday_minutes:holiday}=coverageTotals(row);
+  if(!Number.isFinite(net)||net<=0)return true;
+  // Never acknowledge overlapping live generated punches. Correct/void them
+  // first. Acknowledgements match exact input facts, never merely a date.
+  if(row.live_generated)return row.dst_uncertain||row.employment_uncertain||work!==net||leave>0;
+  if(row.acknowledged)return false;
+  if(row.dst_uncertain||row.employment_uncertain||row.disposition==='suppressed')return true;
+  if(findFixedHoliday(row.work_date)&&row.disposition!=='generated'){
+    if(holiday<net)return true;
+  }
+  return work+leave<net||(work>0&&leave>0&&work+leave>net)||leave>net;
+}
+async function loadCoverageRows(db,ids,period,{includeFuture=true,dates=null}={}){
+  if(!ids.length)return [];
   const result=await db.query(`WITH candidate AS (
-    SELECT e.id employee_id,d.day, r.id revision_id
+    SELECT e.id employee_id,d.day
     FROM employees e CROSS JOIN LATERAL
       (SELECT v::date AS day FROM generate_series($2::date::timestamp,$3::date::timestamp,interval '1 day') v
        WHERE $5::date[] IS NULL OR v::date=ANY($5::date[])) d
@@ -84,17 +86,28 @@ async function coverageByEmployee(db,ids,period,{includeFuture=true,dates=null}=
       AND EXTRACT(ISODOW FROM d.day)::smallint=ANY(r.days) AND ${employedOn('e','d.day')}
       AND ($4::boolean OR d.day<${COUNTY_TODAY})
     UNION
-    SELECT g.employee_id,g.work_date,g.revision_id FROM recurring_generation_days g
+    SELECT g.employee_id,g.work_date FROM recurring_generation_days g
     WHERE g.employee_id=ANY($1::int[]) AND g.disposition='generated' AND g.work_date BETWEEN $2::date AND $3::date
       AND ($5::date[] IS NULL OR g.work_date=ANY($5::date[]))
-  )
-  SELECT c.employee_id,to_char(c.day,'YYYY-MM-DD') AS work_date,g.disposition,
+  ), facts AS (
+  SELECT c.employee_id,c.day,to_char(c.day,'YYYY-MM-DD') AS work_date,g.disposition,
+    COALESCE(gr.id,r.id)::text AS revision_id,r.id::text AS current_revision_id,
+    EXISTS(SELECT 1 FROM recurring_employment_gaps gap WHERE gap.employee_id=c.employee_id
+      AND (gap.start_date IS NULL OR gap.start_date<=c.day) AND (gap.end_date IS NULL OR gap.end_date>=c.day)) employment_uncertain,
+    EXISTS(SELECT 1 FROM time_entries te CROSS JOIN LATERAL (VALUES(te.clock_in),(te.clock_out)) v(t)
+      WHERE te.employee_id=c.employee_id AND te.deleted_at IS NULL AND te.clock_in>=c.day AND te.clock_in<c.day+interval '1 day'
+      AND ((v.t AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York'<>v.t
+        OR (((v.t AT TIME ZONE 'America/New_York')-interval '1 hour') AT TIME ZONE 'America/New_York')=v.t
+        OR (((v.t AT TIME ZONE 'America/New_York')+interval '1 hour') AT TIME ZONE 'America/New_York')=v.t)) dst_uncertain,
+    COALESCE((SELECT jsonb_agg(jsonb_build_array(te.id,te.clock_in,te.clock_out,EXTRACT(EPOCH FROM te.deleted_at)) ORDER BY te.id)
+      FROM time_entries te WHERE te.employee_id=c.employee_id AND te.clock_in>=c.day AND te.clock_in<c.day+interval '1 day'),'[]'::jsonb) punch_facts,
+    COALESCE((SELECT jsonb_agg(jsonb_build_array(l.leave_type,l.status,l.quarter_hours) ORDER BY l.leave_type,l.status,l.quarter_hours) FROM leave_entries l WHERE l.employee_id=c.employee_id AND l.leave_date=c.day),'[]'::jsonb) leave_facts,
     EXTRACT(EPOCH FROM (COALESCE(gr.clock_out,r.clock_out)-COALESCE(gr.clock_in,r.clock_in)))/60
       -COALESCE(gr.lunch_minutes,r.lunch_minutes) AS expected_minutes,
     EXISTS(SELECT 1 FROM recurring_generation_entries m JOIN time_entries te ON te.id=m.time_entry_id
       WHERE m.generation_id=g.id AND te.deleted_at IS NULL) live_generated,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('clock_in',te.clock_in AT TIME ZONE 'America/New_York',
-      'clock_out',te.clock_out AT TIME ZONE 'America/New_York','entry_date_iso',to_char(te.clock_in,'YYYY-MM-DD')))
+      'clock_out',te.clock_out AT TIME ZONE 'America/New_York','entry_date_iso',to_char(te.clock_in,'YYYY-MM-DD')) ORDER BY te.id)
       FROM time_entries te WHERE te.employee_id=c.employee_id AND te.deleted_at IS NULL
       AND te.clock_in>=c.day AND te.clock_in<c.day+interval '1 day' AND te.clock_out>te.clock_in),'[]'::jsonb) entries,
     COALESCE((SELECT SUM(l.quarter_hours)*15 FROM leave_entries l WHERE l.employee_id=c.employee_id
@@ -103,13 +116,23 @@ async function coverageByEmployee(db,ids,period,{includeFuture=true,dates=null}=
       AND l.leave_date=c.day AND l.status='approved' AND l.leave_type IN ('holiday','holiday_leave','regular_holiday','regular_holiday_leave')),0) approved_holiday_minutes,
     COALESCE(ls.enabled,FALSE) lunch_enabled,COALESCE(ls.minutes,0) lunch_minutes,
     EXISTS(SELECT 1 FROM forced_lunch_waivers w WHERE w.employee_id=c.employee_id AND w.work_date=c.day AND w.active=TRUE) lunch_waived
-  FROM candidate c JOIN recurring_schedule_revisions r ON r.id=c.revision_id
+  FROM candidate c LEFT JOIN LATERAL (SELECT * FROM recurring_schedule_revisions r WHERE r.employee_id=c.employee_id AND r.effective_date<=c.day
+    ORDER BY r.effective_date DESC,r.id DESC LIMIT 1) r ON TRUE
   LEFT JOIN recurring_generation_days g ON g.employee_id=c.employee_id AND g.work_date=c.day
   LEFT JOIN recurring_schedule_revisions gr ON gr.id=g.revision_id
   LEFT JOIN LATERAL (SELECT enabled,minutes FROM forced_lunch_setting_history s WHERE s.employee_id=c.employee_id
     AND s.effective_date<=c.day ORDER BY effective_date DESC LIMIT 1) ls ON TRUE
-  ORDER BY c.employee_id,c.day`,[ids,period.pay_period_start,period.pay_period_end,includeFuture,dates]);
-  return groupDates(result.rows.filter(coverageNeedsReview));
+  ), signed_facts AS (
+    SELECT f.*,to_jsonb(f)-'day'-'entries' AS facts FROM facts f
+  )
+  SELECT f.*,md5(f.facts::text) AS facts_token,
+    EXISTS(SELECT 1 FROM recurring_coverage_acknowledgments a
+      WHERE a.employee_id=f.employee_id AND a.work_date=f.day AND a.facts=f.facts) acknowledged
+  FROM signed_facts f ORDER BY f.employee_id,f.day`,[ids,period.pay_period_start,period.pay_period_end,includeFuture,dates]);
+  return result.rows;
+}
+async function coverageByEmployee(db,ids,period,options){
+  return groupDates((await loadCoverageRows(db,ids,period,options)).filter(coverageNeedsReview));
 }
 async function unresolvedRecurringDays(db,id,period,options){return (await coverageByEmployee(db,[id],period,options)).get(Number(id))||[];}
 async function recurringReviewDaysByEmployee(db,ids,period,options){
@@ -123,4 +146,4 @@ async function assertRecurringReadyForSignoff(check,db,id,period){
   const dates=await check(db,id,period);
   if(dates.length)throw Object.assign(new Error('Scheduled time needs review on '+dates.join(', ')+'. Generate, correct, or document a skipped or short workday before signing or approving.'),{statusCode:409});
 }
-module.exports={recurringConflictDays,displayedRecurringConflictDays,visibleRecurringConflictDays,unresolvedRecurringDays,recurringPayrollReviewDays,recurringReviewDaysByEmployee,assertRecurringReadyForSignoff,recurringRosterPredicate,coverageNeedsReview};
+module.exports={recurringConflictDays,displayedRecurringConflictDays,visibleRecurringConflictDays,unresolvedRecurringDays,recurringPayrollReviewDays,recurringReviewDaysByEmployee,assertRecurringReadyForSignoff,recurringRosterPredicate,coverageNeedsReview,coverageTotals,loadCoverageRows};

@@ -14,7 +14,7 @@ const compact=sql=>String(sql).replace(/\s+/g,' ').trim();
 function database(initial=[]){
   let committed={employees:structuredClone(initial),heads:[],history:[]};
   let transaction=null;
-  const db={queries:[],releases:0,failHead:false,
+  const db={queries:[],releases:0,failHead:false,busyDirectory:false,busyEmployee:false,
     get state(){return committed;},
     get current(){return transaction||committed;},
   };
@@ -26,8 +26,9 @@ function database(initial=[]){
       if(q==='ROLLBACK'){transaction=null;return {rows:[]};}
       assert(transaction,'all synchronization writes/reads must use the transaction client');
       const state=transaction;
-      if(q==='SELECT pg_advisory_xact_lock(84725,1)')return {rows:[]};
-      if(q.startsWith("SELECT id FROM employees WHERE (auth_source='portal'")&&q.endsWith('ORDER BY id FOR NO KEY UPDATE'))return {rows:state.employees.map(e=>({id:e.id})).sort((a,b)=>a.id-b.id)};
+      if(q.startsWith('SET LOCAL '))return {rows:[]};
+      if(q==='SELECT pg_try_advisory_xact_lock(84725,1) AS acquired')return {rows:[{acquired:!db.busyDirectory}]};
+      if(q.startsWith("SELECT id FROM employees WHERE (auth_source='portal'")&&q.endsWith('ORDER BY id FOR NO KEY UPDATE NOWAIT')){if(db.busyEmployee)throw Object.assign(new Error('busy employee'),{code:'55P03'});return {rows:state.employees.map(e=>({id:e.id})).sort((a,b)=>a.id-b.id)};}
       if(q.includes('FROM departments')||q.startsWith('INSERT INTO departments'))return {rows:[{id:args[0]||10}]};
       if(q.startsWith('SELECT COUNT(*)'))return {rows:[{count:state.employees.filter(e=>e.active).length}]};
       if(q.includes('FROM employees WHERE portal_user_id=$1'))return {rows:state.employees.filter(e=>e.portal_user_id===args[0])};
@@ -111,6 +112,18 @@ function checkRoles(db){
   assert.strictEqual(db.state.heads.filter(h=>h.active).length,4);
   await api.syncPortalDirectory();
   assert.strictEqual(db.state.heads.length,4,'repeated directory sync must not duplicate relationships');
+
+  // A stalled directory or employee lock must fail promptly and roll back,
+  // rather than queue another pool connection behind a blocking lock.
+  db.busyDirectory=true;
+  await assert.rejects(api.syncPortalUser({...records[0],sub:records[0].portal_user_id}),e=>e.statusCode===503);
+  await assert.rejects(api.syncPortalDirectory(),e=>e.statusCode===503);
+  db.busyDirectory=false;db.busyEmployee=true;
+  await assert.rejects(api.syncPortalDirectory(),e=>e.code==='55P03');
+  db.busyEmployee=false;
+  assert(db.queries.includes("SET LOCAL lock_timeout='500ms'"));
+  await api.syncPortalDirectory();
+  checkRoles(db);
 
   // An old Portal payload omitting the field must preserve migrated links.
   api.context.directory=records.map(({is_department_head,...r})=>r);

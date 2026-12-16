@@ -7,7 +7,7 @@ const path=require('node:path');
 const {Pool}=require('pg');
 const {processDay,recordReview,runRecurringGeneration}=require('../lib/recurring-generation-job');
 const {findGeneration}=require('../lib/recurring-generation-store');
-const {recurringConflictDays,recurringPayrollReviewDays,unresolvedRecurringDays,coverageNeedsReview}=require('../lib/recurring-generation-conflicts');
+const {recurringConflictDays,recurringPayrollReviewDays,unresolvedRecurringDays,coverageNeedsReview,loadCoverageRows}=require('../lib/recurring-generation-conflicts');
 const {replaceDayPunchSequence}=require('../lib/punch-sequence');
 const {createQuickPunchRouter}=require('../routes/quick-punch');
 const {createLeaveRouter}=require('../routes/leave');
@@ -47,7 +47,17 @@ async function main(){
       INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source)
       VALUES (2,'2026-11-16',40,'synthetic-test') ON CONFLICT(employee_id,effective_date) DO UPDATE SET weekly_hours_cap=40;`);
     await owner.query(read('backend/scripts/recurring-production-preflight.sql'));
-    await owner.query(read('backend/scripts/recurring-schedules-migration.sql'));
+    const migration=read('backend/scripts/recurring-schedules-migration.sql');
+    await owner.query(migration);
+    await owner.query(migration);
+    const badSchema=await owner.connect();
+    try{
+      await badSchema.query('ALTER TABLE recurring_generation_days ADD COLUMN incompatible_test integer');
+      await assert.rejects(badSchema.query(migration),/schema differs from recorded migration/);
+      await badSchema.query('ROLLBACK');
+      await badSchema.query('ALTER TABLE recurring_generation_days DROP COLUMN incompatible_test');
+      await badSchema.query(migration);
+    }finally{badSchema.release();}
     await owner.query(`INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,days,clock_in,clock_out,lunch_minutes)
       VALUES(2,1,'active','2026-11-16',ARRAY[1,2,3,4,5]::smallint[],'08:00','17:00',60);
       INSERT INTO forced_lunch_setting_history(employee_id,effective_date,enabled,minutes) VALUES(2,'2026-11-16',true,60);`);
@@ -196,6 +206,7 @@ async function main(){
     assert.equal(correctedSignoff.statusCode,200,JSON.stringify(correctedSignoff.body));
     // Leave rescinded after the retry window must become unresolved again.
     await recordReview(app,4,'2026-10-28','skipped','full_day_approved_leave');
+    await owner.query("UPDATE recurring_generation_reviews SET last_attempt_at=now()-interval '2 hours' WHERE employee_id=4 AND work_date='2026-10-28'");
     await owner.query("UPDATE leave_entries SET status='voided' WHERE employee_id=4 AND leave_date='2026-10-28'");
     assert.deepEqual(await unresolvedRecurringDays(app,4,past),['2026-10-28']);
     await runRecurringGeneration(app,{enabled:true,log:{warn(){},info(){},error(){}},process:async()=>({state:'review',reason:'test only'})});
@@ -259,6 +270,49 @@ async function main(){
       assert.equal(sign.statusCode,409,JSON.stringify(sign.body));
       assert.match(sign.body.error,/2026-10-29/);
     }finally{await one.end();}
+    // Employment history survives a portal reactivation that clears the
+    // transient removal date. The initial inactive state is a known gap.
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,active,is_active,access_removed_at)
+      VALUES(8,'Test','Rehired',10,false,false,'2026-11-18 12:00-05');
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,days,clock_in,clock_out,lunch_minutes)
+      VALUES(8,1,'active','2026-11-16',ARRAY[1,2,3,4,5]::smallint[],'08:00','16:00',0);
+      UPDATE employees SET active=true,is_active=true,access_removed_at=NULL WHERE id=8;`);
+    assert.equal((await processDay(app,8,'2026-11-19',{enforceRecoveryWindow:false})).reason,'employment_gap_or_boundary');
+    assert.equal(await findGeneration(app,8,'2026-11-19'),null);
+    assert(!(await unresolvedRecurringDays(app,8,period)).includes('2026-11-19'));
+    // Real transition, not just seeded data.
+    await owner.query('UPDATE employees SET active=false,is_active=false WHERE id=8');
+    await owner.query('UPDATE employees SET active=true,is_active=true,access_removed_at=NULL WHERE id=8');
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM recurring_employment_gaps WHERE employee_id=8 AND end_date IS NOT NULL')).rows[0].n,2);
+    // Manual work plus approved leave exceeds the scheduled net. An explicit
+    // acknowledgement accepts exactly the reviewed facts and no later change.
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(9,'Test','Coverage',10);
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+      VALUES(9,1,'active','2026-11-26','2026-11-26',ARRAY[4]::smallint[],'08:00','16:00',0);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(9,'2026-11-26 08:00','2026-11-26 16:00','closed');
+      INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id)
+      VALUES(9,'2026-11-26','holiday',32,'approved',1);`);
+    assert.deepEqual(await unresolvedRecurringDays(app,9,period),['2026-11-26']);
+    const dayPeriod={pay_period_start:'2026-11-26',pay_period_end:'2026-11-26'};
+    const [facts]=await loadCoverageRows(app, [9],dayPeriod);
+    const acknowledge=(token)=>{const r=makeRes();return route(scheduleRouter,'post','/admin/recurring-schedules/:employeeId/acknowledge')(
+      {user:{id:1,app_admin_scope:'all'},params:{employeeId:'9'},body:{work_date:'2026-11-26',reason:'Authorized holiday work plus credit',facts_token:token}},r).then(()=>r);};
+    assert.equal((await acknowledge('stale')).statusCode,409);
+    const accepted=await acknowledge(facts.facts_token);assert.equal(accepted.statusCode,201,JSON.stringify(accepted.body));
+    assert.deepEqual(await unresolvedRecurringDays(app,9,period),[]);
+    await owner.query("UPDATE time_entries SET clock_out='2026-11-26 15:00' WHERE employee_id=9");
+    assert.deepEqual(await unresolvedRecurringDays(app,9,period),['2026-11-26']);
+    // Ambiguous fall-back endpoint: the canonical shared payroll loader and
+    // coverage agree on elapsed hours and the day requires review.
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(10,'Test','DST',10);
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+      VALUES(10,1,'active','2026-11-01','2026-11-01',ARRAY[7]::smallint[],'00:00','01:30',0);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(10,'2026-11-01 00:00','2026-11-01 01:30','closed');
+      INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(10,'2026-10-19',NULL,'synthetic-test') ON CONFLICT DO NOTHING;`);
+    const [dst]=await loadCoverageRows(app,[10],past);
+    assert.equal(dst.dst_uncertain,true);
+    assert.equal((await loadExtraHoursSummary(app,10,past)).summary.period.total_worked_hours,2.5);
+    assert.deepEqual(await unresolvedRecurringDays(app,10,past),['2026-11-01']);
     // Cross-actor schedule saves need compatible key-share locks on actors.
     const future=(await owner.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date+21,'YYYY-MM-DD') AS day")).rows[0].day;
     const schedulePayload={state:'active',effective_date:future,days:[1,2,3,4,5],clock_in:'08:00',clock_out:'16:00',lunch_minutes:0};
