@@ -369,6 +369,39 @@ async function main(){
       assert.equal((await inFlight).statusCode,200,'Authorized snapshot may finish consistently');
       assert.equal((await history()).statusCode,403,'New request must observe transfer');
     }finally{await scopedOne.end();}
+    // A target who changes departments between the initial authorization and
+    // employee lock must be rejected by BOTH actual payroll mutation routes.
+    for(const url of ['/payroll/finalize-timecard','/payroll/finalize-pay-period']){
+      await owner.query('UPDATE employees SET department_id=10 WHERE id=9');
+      let entered,releaseScope;const authorized=new Promise(r=>entered=r),resume=new Promise(r=>releaseScope=r);
+      let paused=false;
+      const payrollTransfer=createPayrollRouter({...shared,canAccessEmployee:async(_user,id,_perm,db=liveApp)=>{
+        if(Number(id)!==9)return false;
+        const target=(await db.query('SELECT department_id FROM employees WHERE id=$1',[id])).rows[0];
+        if(!paused){paused=true;entered();await resume;}
+        return target?.department_id===10;
+      },recurringConflictCheck:recurringPayrollReviewDays});
+      const rejected=makeRes();const pending=route(payrollTransfer,'post',url)({user:{id:1},body:{employee_id:9}},rejected);
+      await Promise.race([authorized,pending.then(()=>{throw Error('Finalization returned before transfer barrier');})]);
+      try{await owner.query('UPDATE employees SET department_id=20 WHERE id=9');}finally{releaseScope();}
+      await pending;
+      assert.equal(rejected.statusCode,403,JSON.stringify(rejected.body));
+      assert.match(rejected.body.error,/scope changed/);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM pay_period_approvals WHERE employee_id=9 AND payroll_finalized_at IS NOT NULL')).rows[0].n,0);
+    }
+    // Non-holiday mixed coverage in both insertion orders. Equal split is
+    // accepted; a second full day's work or leave reopens coverage.
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(11,'Test','Mixed',10);
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+      VALUES(11,1,'active','2026-11-16','2026-11-17',ARRAY[1,2]::smallint[],'08:00','16:00',0);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(11,'2026-11-16 08:00','2026-11-16 12:00','closed');
+      INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id)
+      VALUES(11,'2026-11-16','vacation',16,'approved',1),(11,'2026-11-17','vacation',16,'approved',1);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(11,'2026-11-17 08:00','2026-11-17 12:00','closed');`);
+    assert.deepEqual(await unresolvedRecurringDays(app,11,period),[]);
+    await owner.query("UPDATE time_entries SET clock_out=clock_in+interval '8 hours' WHERE employee_id=11");
+    await owner.query("UPDATE leave_entries SET quarter_hours=32 WHERE employee_id=11");
+    assert.deepEqual(await unresolvedRecurringDays(app,11,period),['2026-11-16','2026-11-17']);
     // Real PostgreSQL directory lock behavior with one app pool connection.
     // Hold the directory advisory lock (SSO) and a target employee row (batch).
     const syncOne=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York',max:1,connectionTimeoutMillis:1500});
@@ -394,8 +427,29 @@ async function main(){
         await assert.rejects(sync.syncPortalDirectory(),e=>e.code==='55P03');
         assert(Date.now()-start<2500,'Directory prelock must fail fast');
         assert.equal((await syncOne.query('SELECT 1 AS ok')).rows[0].ok,1,'Pool slot released while target stays locked');
+        // An unrelated clock-out uses the same one-slot pool while the
+        // directory target remains locked. No authentication network call is
+        // needed for this route-level lock/clock regression.
+        if((await owner.query("SELECT localtime>time '00:10' AS yes")).rows[0].yes){
+          await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(12,'Test','Unrelated Clock',10);
+            INSERT INTO time_entries(employee_id,clock_in,status) VALUES(12,(now() AT TIME ZONE 'America/New_York')-interval '10 minutes','open');`);
+          const otherRouter=createQuickPunchRouter({pool:syncOne,requireUser:noop,requireAnyPermission:()=>noop,audit:async()=>{}});
+          const otherOut=makeRes();
+          await Promise.race([route(otherRouter,'post','/clock-out')({user:{id:12,first_name:'Test',permissions:['clock_in_out']},body:{location_status:'unavailable'},headers:{}},otherOut),
+            new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Unrelated clock-out stalled')),2500);t.unref();})]);
+          assert.equal(otherOut.statusCode,200,JSON.stringify(otherOut.body));
+        }
       }finally{await holder.query('ROLLBACK');holder.release();}
     }finally{await syncOne.end();}
+    // Discovery cannot wait indefinitely on DDL/table-level contention.
+    const discoveryBlocker=await owner.connect();
+    try{
+      await discoveryBlocker.query('BEGIN');await discoveryBlocker.query('LOCK TABLE recurring_schedule_revisions IN ACCESS EXCLUSIVE MODE');
+      const started=Date.now();
+      await assert.rejects(runRecurringGeneration(app,{enabled:true,log:{warn(){},info(){},error(){}}}),e=>e.code==='55P03');
+      assert(Date.now()-started<2500,'Initial discovery lock timeout must be bounded');
+      assert.equal((await app.query('SELECT 1 AS ok')).rows[0].ok,1);
+    }finally{await discoveryBlocker.query('ROLLBACK');discoveryBlocker.release();}
     // Synthetic 60-employee historical backlog, including failed review
     // persistence and two concurrent worker instances.
     await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id)
