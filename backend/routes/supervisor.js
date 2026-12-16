@@ -449,7 +449,7 @@ function createSupervisorRouter({
           time_entry_id: updatedEntry.rows[0].id,
           created_new_entry: !existing,
           invalidated_approval_ids: invalidated.map((row) => row.id),
-        });
+        },client);
         return res.json({
           message: existing ? 'Request approved' : 'Missing time request approved and punch created',
           entry: updatedEntry.rows[0],
@@ -542,7 +542,7 @@ function createSupervisorRouter({
         await audit(req.user.id, 'deny_time_change_request', 'time_change_request', requestId, {
           employee_id: requestResult.rows[0].employee_id,
           supervisor_note: supervisorNote,
-        });
+        },client);
         return res.json({ message: 'Request denied' });
       } catch (err) {
         if (client) await client.query('ROLLBACK').catch(() => {});
@@ -733,7 +733,7 @@ function createSupervisorRouter({
         client = await pool.connect();
         await client.query('BEGIN');
 
-        await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE', [employeeId]);
+        await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [employeeId]);
 
         const approvalResult = await client.query(
           `SELECT * FROM pay_period_approvals
@@ -813,7 +813,7 @@ function createSupervisorRouter({
         if (!updated.rows.length) throw new Error('Timecard changed while it was being approved');
         await client.query('COMMIT');
 
-        await audit(req.user.id, 'approve_timecard', 'employee', employeeId, period);
+        await audit(req.user.id, 'approve_timecard', 'employee', employeeId, period,client);
         return res.json({ message: 'Timecard approved' });
       } catch (err) {
         if (client) await client.query('ROLLBACK').catch(() => {});
@@ -852,7 +852,7 @@ function createSupervisorRouter({
         const period = await getRequestedPayPeriod(req);
         client = await pool.connect();
         await client.query('BEGIN');
-        await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE', [employeeId]);
+        await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [employeeId]);
         const approvalResult = await client.query(
           `SELECT * FROM pay_period_approvals
             WHERE employee_id=$1 AND pay_period_start=$2::date AND pay_period_end=$3::date
@@ -867,7 +867,7 @@ function createSupervisorRouter({
         if (approval.payroll_finalized_at) {
           const canReopen =
             userHasPermission(req.user,'reopen_timecard')
-            && await canAccessEmployee(req.user,employeeId,['reopen_timecard']);
+            && await canAccessEmployee(req.user,employeeId,['reopen_timecard'],client);
           if(!canReopen){
             await client.query('ROLLBACK');
             return res.status(403).json({ error: 'Reopen permission is required for a payroll-finalized timecard.' });
@@ -905,7 +905,7 @@ function createSupervisorRouter({
           note: supervisorNote,
           pay_period_start: period.pay_period_start,
           pay_period_end: period.pay_period_end,
-        });
+        },client);
         return res.json({ message: returnText });
       } catch (err) {
         if (client) await client.query('ROLLBACK').catch(() => {});
@@ -1085,6 +1085,7 @@ function createSupervisorRouter({
           'time_entry',
           timeEntryId,
           { reason, invalidated_approval_ids: invalidated.rows.map((row) => row.id), reopened_finalized_card_ids: finalized.map(card => card.id) },
+          client,
         );
         return res.json({ message: 'Time entry updated', entry: result.rows[0] });
       } catch (err) {

@@ -3,6 +3,7 @@ const express = require('express');
 const {validateSchedule} = require('../lib/recurring-schedules');
 const {enumerateDays,selectedRevision} = require('../lib/recurring-generation-plan');
 const {projection,loadDayPlan} = require('../lib/recurring-generation-context');
+const {recurringReviewDaysByEmployee}=require('../lib/recurring-generation-conflicts');
 const {generationEnabled} = require('../lib/recurring-generation-job');
 
 function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,canAccessEmployee}) {
@@ -55,7 +56,11 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
         WHERE q.employee_id=$1 AND q.state IN ('review','blocked','retry','error')
         AND NOT EXISTS(SELECT 1 FROM recurring_generation_days g WHERE g.employee_id=q.employee_id AND g.work_date=q.work_date)
         ORDER BY q.work_date DESC`,[id]);
-      return res.json(result.rows);
+      if(!result.rows.length)return res.json([]);
+      const days=result.rows.map(r=>r.work_date);
+      const actionable=await recurringReviewDaysByEmployee(pool,[id],{pay_period_start:days.at(-1),pay_period_end:days[0]},{dates:days,includeFuture:false});
+      const missing=new Set(actionable.get(id)||[]);
+      return res.json(result.rows.filter(r=>missing.has(r.work_date)));
     }catch(err){return fail(res,err);}
   });
   router.get('/admin/recurring-schedules/:employeeId/history',...gate,async(req,res)=>{
@@ -98,7 +103,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       if(!await scope(req.user,id))return res.status(403).json({error:'Access denied'});
       client=await pool.connect();
       await client.query('BEGIN');
-      const employee=(await client.query('SELECT id,department_id FROM employees WHERE id=$1 FOR UPDATE',[id])).rows[0];
+      const employee=(await client.query('SELECT id,department_id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[id])).rows[0];
       if(!employee || (req.user.app_admin_scope!=='all' && !(Number(req.user.department_id)>0 && Number(req.user.department_id)===Number(employee.department_id))))throw Object.assign(new Error('Access denied'),{statusCode:403});
       const revision=selectedRevision((await client.query(`SELECT ${projection} FROM recurring_schedule_revisions r WHERE r.employee_id=$1 AND r.effective_date<=$2::date`,[id,day])).rows,day);
       if(!revision||revision.state!=='active'||(revision.end_date&&day>revision.end_date)||!revision.days.includes(new Date(day+'T12:00:00Z').getUTCDay()||7))throw Object.assign(new Error('No active scheduled workday on this date'),{statusCode:409});
@@ -121,7 +126,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       if(!await scope(req.user,id))return res.status(403).json({error:'Access denied'});
       client=await pool.connect();
       await client.query('BEGIN');
-      const employee=await client.query("SELECT id,department_id,active,is_active FROM employees WHERE id=$1 FOR UPDATE",[id]);
+      const employee=await client.query("SELECT id,department_id,active,is_active FROM employees WHERE id=$1 FOR NO KEY UPDATE",[id]);
       const e=employee.rows[0];
       if(!e){await client.query('ROLLBACK');return res.status(404).json({error:'Employee not found'});}
       // Recheck the locked employee's department, without relying on an earlier read.
@@ -142,6 +147,15 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       if(!previous && v.state!=='active'){
         await client.query('ROLLBACK');return res.status(400).json({error:'Create a schedule first'});
       }
+      // A revision remains authoritative until the next effective revision,
+      // even after its end date. Never change an already signed/approved card.
+      const locked=await client.query(`SELECT 1 FROM pay_period_approvals a WHERE a.employee_id=$1
+        AND a.pay_period_end >= $2::date
+        AND a.pay_period_start < COALESCE((SELECT min(r.effective_date) FROM recurring_schedule_revisions r
+          WHERE r.employee_id=$1 AND r.effective_date>$2::date),'infinity'::date)
+        AND (a.employee_signed_at IS NOT NULL OR a.supervisor_approved_at IS NOT NULL
+          OR a.payroll_finalized_at IS NOT NULL OR a.status NOT IN ('open','returned_to_employee')) LIMIT 1`,[id,v.effective_date]);
+      if(locked.rows.length)throw Object.assign(new Error('Schedule would affect a locked timecard. Reopen the card or choose an effective date in an open period.'),{statusCode:409});
       const inserted=await client.query(`INSERT INTO recurring_schedule_revisions
         (employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id::text AS id`,

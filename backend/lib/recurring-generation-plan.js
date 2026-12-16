@@ -41,11 +41,14 @@ function planDay({day,revisions,employee,approvals=[],entries=[],leaves=[],pendi
   if(leaves.some(l=>l.status==='pending'))return out('blocked','pending_leave');
   const calendar=getHolidayCalendar(Number(day.slice(0,4)));
   if(!calendar.length)return out('review','county_holiday_calendar_missing');
-  if(findFixedHoliday(day))return out('skipped','county_holiday');
   const start=minutes(r.clock_in),end=minutes(r.clock_out),lunch=Number(r.lunch_minutes),net=end-start-lunch;
   if(!Number.isInteger(net)||net<=0||lunch<0)return out('review','invalid_schedule');
   const approved=leaves.filter(l=>l.status==='approved');
   const leaveMinutes=approved.reduce((n,l)=>n+Number(l.quarter_hours)*15,0);
+  if(findFixedHoliday(day)){
+    const holidayMinutes=approved.filter(l=>['holiday','holiday_leave','regular_holiday','regular_holiday_leave'].includes(l.leave_type)).reduce((n,l)=>n+Number(l.quarter_hours)*15,0);
+    return holidayMinutes>=net?out('skipped','county_holiday'):out('review','holiday_credit_needs_review');
+  }
   if(approved.length){
     if(leaveMinutes>=net)return out('skipped','full_day_approved_leave');
     // Leave records carry hours, not start/end times. Do not invent which hours were worked.

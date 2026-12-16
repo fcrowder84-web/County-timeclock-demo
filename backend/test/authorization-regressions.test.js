@@ -82,7 +82,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
         const q=compact(sql);
         if(q==='BEGIN'||q==='ROLLBACK') return {rows:[]};
         if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM leave_entries'))return {rows:[{id:8}]};
-        if(q.includes('FROM employees WHERE id=$1 FOR UPDATE')) return {rows:[{id:8}]};
+        if(q.includes('FROM employees WHERE id=$1 FOR NO KEY UPDATE')) return {rows:[{id:8}]};
         if(q.includes('FROM pay_period_approvals')) return {rows:[{
           id:10,employee_id:8,status:'payroll_finalized',
           employee_signed_at:'2026-09-20T17:00:00Z',
@@ -120,7 +120,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
         const q=compact(sql);
         if(q==='BEGIN'||q==='ROLLBACK') return {rows:[]};
         if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM leave_entries'))return {rows:[{id:8}]};
-        if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE')) return {rows:[{id:8}]};
+        if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE')) return {rows:[{id:8}]};
         if(q.includes('FROM pay_period_approvals')) return {rows:[{
           id:11,employee_id:8,status:'payroll_finalized',
           payroll_finalized_at:'2026-09-21T09:00:00Z',

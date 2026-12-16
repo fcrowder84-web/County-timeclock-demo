@@ -16,7 +16,7 @@ CREATE TABLE recurring_schedule_revisions (
   CHECK (clock_out > clock_in AND lunch_minutes*60 < EXTRACT(EPOCH FROM (clock_out-clock_in)))
 );
 CREATE INDEX recurring_schedule_revisions_employee_idx
-  ON recurring_schedule_revisions(employee_id,id DESC);
+  ON recurring_schedule_revisions(employee_id,effective_date DESC,id DESC);
 GRANT SELECT, INSERT ON recurring_schedule_revisions TO timeclock_app;
 GRANT USAGE, SELECT ON SEQUENCE recurring_schedule_revisions_id_seq TO timeclock_app;
 -- Durable generation provenance, independent of mutable/deletable time entries.
@@ -49,4 +49,12 @@ CREATE TABLE recurring_generation_reviews (
   PRIMARY KEY(employee_id,work_date)
 );
 GRANT SELECT, INSERT, UPDATE ON recurring_generation_reviews TO timeclock_app;
+CREATE INDEX recurring_generation_reviews_skipped_idx ON recurring_generation_reviews(employee_id,work_date)
+  WHERE state='skipped' AND reason IN ('full_day_approved_leave','county_holiday');
+CREATE TABLE recurring_generation_scan_cursor (
+  employee_id integer PRIMARY KEY REFERENCES employees(id),
+  revision_id bigint NOT NULL,
+  next_date date NOT NULL
+);
+GRANT SELECT, INSERT, UPDATE ON recurring_generation_scan_cursor TO timeclock_app;
 COMMIT;

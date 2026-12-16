@@ -7,6 +7,7 @@ const { fetchWeeklyExtraHours } = require('../lib/weekly-cap-extra-hours');
 const { loadExtraHoursSummary } = require('../lib/timecard-extra-approval');
 const { hasEmployeeSignoffOrOverride } = require('../lib/timecard-signoff');
 const {decoratePayrollRow}=require('../lib/payroll-visibility');
+const {recurringRosterPredicate}=require('../lib/recurring-generation-conflicts');
 
 function positiveInt(value,label='employee'){
   const parsed=Number(value);
@@ -18,13 +19,13 @@ function positiveInt(value,label='employee'){
   return parsed;
 }
 
-async function filterRowsByScope(rows,employeeIdKey,user,permissionKey,canAccessEmployee){
+async function filterRowsByScope(rows,employeeIdKey,user,permissionKey,canAccessEmployee,db){
   const allowed=new Map();
   const visible=[];
   for(const row of rows){
     const employeeId=Number(row[employeeIdKey]);
     if(!allowed.has(employeeId)){
-      allowed.set(employeeId,await canAccessEmployee(user,employeeId,[permissionKey]));
+      allowed.set(employeeId,await canAccessEmployee(user,employeeId,[permissionKey],db));
     }
     if(allowed.get(employeeId)) visible.push(row);
   }
@@ -119,8 +120,9 @@ async function finalizationState(db,employeeId,period,{lock=false,recurringConfl
 async function assertRecurringOutputReady(db,employeeIds,period,check){
   if(!check)return;
   const conflicts=[];
+  const batch=check.batch?await check.batch(db,employeeIds,period):null;
   for(const id of employeeIds){
-    const dates=await check(db,id,period);
+    const dates=batch?(batch.get(id)||[]):await check(db,id,period);
     if(dates.length)conflicts.push({employee_id:id,dates});
   }
   if(conflicts.length){
@@ -174,6 +176,7 @@ function createPayrollRouter({
             AND ppa.pay_period_end=$2::date
            WHERE (
              e.active=TRUE
+             OR ${recurringRosterPredicate('e')}
              OR ppa.id IS NOT NULL
              OR EXISTS (
                SELECT 1 FROM time_entries period_te
@@ -195,10 +198,11 @@ function createPayrollRouter({
         const visible=await filterRowsByScope(result.rows,'id',req.user,'view_payroll_records',canAccessEmployee);
         // Reuse the same payable-hours calculation used by finalization and export.
         // Bound concurrency so a large employee directory does not exhaust the pool.
+        const reviewBatch=recurringConflictCheck?.batch?await recurringConflictCheck.batch(pool,visible.map(r=>Number(r.id)),period,{includeFuture:false}):null;
         for(let offset=0;offset<visible.length;offset+=8){
           await Promise.all(visible.slice(offset,offset+8).map(async row=>{
             if(recurringConflictCheck){
-              row.recurring_conflict_dates=await recurringConflictCheck(pool,Number(row.id),period,{includeFuture:false});
+              row.recurring_conflict_dates=reviewBatch?(reviewBatch.get(Number(row.id))||[]):await recurringConflictCheck(pool,Number(row.id),period,{includeFuture:false});
               if(row.recurring_conflict_dates.length)row.has_payroll_exception=true;
             }
             await decoratePayrollRow(row,async()=>{
@@ -276,6 +280,7 @@ function createPayrollRouter({
            ) lunch_setting ON TRUE
            WHERE (
              e.active=TRUE
+             OR ${recurringRosterPredicate('e')}
              OR ppa.id IS NOT NULL
              OR EXISTS (
                SELECT 1 FROM time_entries period_te
@@ -295,7 +300,7 @@ function createPayrollRouter({
           [period.pay_period_start,period.pay_period_end],
         );
         const rows=await filterRowsByScope(
-          result.rows,'employee_id',req.user,'export_payroll',canAccessEmployee,
+          result.rows,'employee_id',req.user,'export_payroll',canAccessEmployee,db,
         );
         const employeeIds=[...new Set(rows.map(row=>Number(row.employee_id)).filter(Number.isInteger))];
         await assertRecurringOutputReady(db,employeeIds,period,recurringConflictCheck);
@@ -446,6 +451,7 @@ function createPayrollRouter({
            ) lunch_setting ON TRUE
            WHERE (
              e.active=TRUE
+             OR ${recurringRosterPredicate('e')}
              OR ppa.id IS NOT NULL
              OR EXISTS (
                SELECT 1 FROM time_entries period_te
@@ -454,12 +460,14 @@ function createPayrollRouter({
                   AND period_te.clock_in >= $1::date
                   AND period_te.clock_in < ($2::date + INTERVAL '1 day')
              )
+             OR EXISTS (SELECT 1 FROM leave_entries period_leave WHERE period_leave.employee_id=e.id
+               AND period_leave.leave_date BETWEEN $1::date AND $2::date AND period_leave.status IN ('pending','approved'))
            )
            ORDER BY d.name,e.last_name,e.first_name,te.clock_in`,
           [period.pay_period_start,period.pay_period_end],
         );
         const rows=await filterRowsByScope(
-          result.rows,'employee_id',req.user,'view_payroll_records',canAccessEmployee,
+          result.rows,'employee_id',req.user,'view_payroll_records',canAccessEmployee,db,
         );
         const employeeIds=[...new Set(rows.map(row=>Number(row.employee_id)).filter(Number.isInteger))];
         await assertRecurringOutputReady(db,employeeIds,period,recurringConflictCheck);
@@ -559,7 +567,7 @@ function createPayrollRouter({
         const period=await getRequestedPayPeriod(req);
         client=await pool.connect();
         await client.query('BEGIN');
-        await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE',[employeeId]);
+        await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
         const state=await finalizationState(client,employeeId,period,{lock:true,recurringConflictCheck});
         if(state.approval?.payroll_finalized_at||state.approval?.status==='payroll_finalized'){
           await client.query('ROLLBACK');
@@ -586,7 +594,7 @@ function createPayrollRouter({
           pay_period_start:period.pay_period_start,
           pay_period_end:period.pay_period_end,
           approval_id:state.approval.id,
-        });
+        },client);
         return res.json({message:'Timecard payroll finalized',approval:updated.rows[0]});
       }catch(err){
         if(client) await client.query('ROLLBACK').catch(()=>{});
@@ -617,6 +625,7 @@ function createPayrollRouter({
               AND ppa.pay_period_start=$1::date
               AND ppa.pay_period_end=$2::date
             WHERE e.active=TRUE
+               OR ${recurringRosterPredicate('e')}
                OR ppa.id IS NOT NULL
                OR EXISTS (
                  SELECT 1 FROM time_entries te
@@ -637,7 +646,7 @@ function createPayrollRouter({
 
         const authorized=[];
         for(const employee of employees.rows){
-          if(await canAccessEmployee(req.user,employee.id,['finalize_pay_period'])) authorized.push(employee);
+          if(await canAccessEmployee(req.user,employee.id,['finalize_pay_period'],client)) authorized.push(employee);
         }
         if(!authorized.length){
           await client.query('ROLLBACK');
@@ -647,14 +656,16 @@ function createPayrollRouter({
         // Match individual finalization's employee lock. Lock all scoped rows in
         // a stable order before reading approvals, punches, or weekly extras.
         await client.query(
-          'SELECT id FROM employees WHERE id=ANY($1::int[]) ORDER BY id FOR UPDATE',
+          'SELECT id FROM employees WHERE id=ANY($1::int[]) ORDER BY id FOR NO KEY UPDATE',
           [authorized.map(employee=>employee.id).sort((a,b)=>a-b)],
         );
 
+        const bulkReviews=recurringConflictCheck?.batch?await recurringConflictCheck.batch(client,authorized.map(e=>Number(e.id)),period):null;
+        const effectiveCheck=bulkReviews?async(_db,id)=>bulkReviews.get(Number(id))||[]:recurringConflictCheck;
         const blockers=[];
         const ready=[];
         for(const employee of authorized){
-          const state=await finalizationState(client,employee.id,period,{lock:true,recurringConflictCheck});
+          const state=await finalizationState(client,employee.id,period,{lock:true,recurringConflictCheck:effectiveCheck});
           if(state.approval?.payroll_finalized_at||state.approval?.status==='payroll_finalized'){
             continue;
           }
@@ -693,7 +704,7 @@ function createPayrollRouter({
           pay_period_end:period.pay_period_end,
           finalized_employee_ids:ready.map(item=>item.employee.id),
           already_finalized_count:authorized.length-ready.length,
-        });
+        },client);
         return res.json({
           message:ready.length
             ? `${ready.length} timecard${ready.length===1?'':'s'} payroll finalized`

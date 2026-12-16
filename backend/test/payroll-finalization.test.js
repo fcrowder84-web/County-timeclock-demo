@@ -31,7 +31,7 @@ function fakeDb({
       if(sql.includes('FROM forced_lunch_setting_history')) return {rows:[]};
       if(sql.includes('FROM forced_lunch_waivers')) return {rows:[]};
       if(sql.includes('FROM weekly_hours_cap_history')) return {rows:[]};
-      if(sql.includes('SELECT clock_in,clock_out FROM time_entries')) return {rows:[]};
+      if(sql.includes('SELECT clock_in,clock_out,to_char(clock_in,')) return {rows:[]};
       if(sql.includes('SELECT leave_date,leave_type')) return {rows:[]};
       throw new Error('Unexpected test query: '+sql);
     },

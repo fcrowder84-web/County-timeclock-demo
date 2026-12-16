@@ -127,9 +127,9 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     }
   }
 
-  async function requireScopedCapability(user, employeeId, permissionKey, message='You cannot manage leave for this employee') {
+  async function requireScopedCapability(user, employeeId, permissionKey, message='You cannot manage leave for this employee',db=pool) {
     requireCapability(user, permissionKey, message);
-    if (!(await canAccessEmployee(user, employeeId, [permissionKey]))) {
+    if (!(await canAccessEmployee(user, employeeId, [permissionKey],db))) {
       const error = new Error(message);
       error.statusCode = 403;
       throw error;
@@ -158,7 +158,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     if(finalized.length){
       const canReopen=
         userHasAnyPermission(user,['reopen_timecard'])
-        && await canAccessEmployee(user,employeeId,['reopen_timecard']);
+        && await canAccessEmployee(user,employeeId,['reopen_timecard'],client);
       if(!canReopen){
         const error=new Error('Reopen permission is required before changing leave in a payroll-finalized timecard.');
         error.statusCode=403;
@@ -233,7 +233,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       const employeeId = Number(req.body.employee_id || req.user.id);
       const onBehalf = employeeId !== Number(req.user.id);
       if (onBehalf) {
-        await requireScopedCapability(req.user, employeeId, 'add_employee_leave');
+        await requireScopedCapability(req.user, employeeId, 'add_employee_leave',undefined,client);
       } else {
         requireCapability(req.user, 'request_leave', 'Request Leave permission required');
       }
@@ -399,6 +399,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
           daily_checks: dailyChecks,
           invalidated_approval_ids: invalidatedApprovalIds,
         },
+        client,
       );
 
       res.status(201).json({
@@ -440,7 +441,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         return res.status(409).json({error:'Only approved leave entries can be directly edited. Pending requests must be reviewed or voided.'});
       }
 
-      await requireScopedCapability(req.user,entry.employee_id,'add_employee_leave');
+      await requireScopedCapability(req.user,entry.employee_id,'add_employee_leave',undefined,client);
       requireCapability(req.user,'void_employee_leave','Void Employee Leave permission required');
 
       const reason=String(req.body?.reason||'').trim();
@@ -599,7 +600,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         daily_hours_override:check.exceeds_standard_day,
         override_reason:overrideReason||null,
         invalidated_approval_ids:invalidatedApprovalIds,
-      });
+      },client);
       return res.json({message:'Leave entry updated',leave_entry:result.rows[0]});
     } catch(err) {
       await client.query('ROLLBACK').catch(()=>{});
@@ -634,13 +635,13 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       const reviewingOwnLeave = Number(entry.employee_id) === Number(req.user.id);
       if (reviewingOwnLeave) {
         requireCapability(req.user, 'approve_own_leave', 'Approve Own Leave permission required');
-        if (!(await canAccessEmployee(req.user,entry.employee_id,['approve_leave']))) {
+        if (!(await canAccessEmployee(req.user,entry.employee_id,['approve_leave'],client))) {
           const error=new Error('You cannot approve your own leave with the current role');
           error.statusCode=403;
           throw error;
         }
       } else {
-        await requireScopedCapability(req.user, entry.employee_id, 'approve_leave');
+        await requireScopedCapability(req.user, entry.employee_id, 'approve_leave',undefined,client);
       }
 
       const status = String(req.body.status || '').toLowerCase();
@@ -678,7 +679,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         employee_id: entry.employee_id,
         review_note: note,
         invalidated_approval_ids:invalidatedApprovalIds,
-      });
+      },client);
       return res.json({ message: `Leave ${status}`, leave_entry: result.rows[0] });
     } catch (err) {
       await client.query('ROLLBACK').catch(()=>{});
@@ -716,7 +717,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         auditAction='withdraw_leave';
       }else{
         // Approved leave requires scoped management authority, including for its owner.
-        await requireScopedCapability(req.user,entry.employee_id,'void_employee_leave');
+        await requireScopedCapability(req.user,entry.employee_id,'void_employee_leave',undefined,client);
         archivedStatus='voided';
         auditAction='void_leave';
       }
@@ -758,7 +759,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         status:archivedStatus,
         reason,
         invalidated_approval_ids:invalidatedApprovalIds,
-      });
+      },client);
       return res.json({
         message: archivedStatus==='withdrawn' ? 'Leave request withdrawn' : 'Leave entry voided',
         leave_entry:result.rows[0],
@@ -785,7 +786,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       await client.query('BEGIN');
 
       // Serialize on-behalf signing with a normal clock-in for this employee.
-      await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE', [employeeId]);
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [employeeId]);
 
       const approvalResult=await client.query(
         `SELECT *
@@ -802,7 +803,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       if(existingApproval?.payroll_finalized_at||existingApproval?.status==='payroll_finalized'){
         const canReopen=
           userHasAnyPermission(req.user,['reopen_timecard'])
-          && await canAccessEmployee(req.user,employeeId,['reopen_timecard']);
+          && await canAccessEmployee(req.user,employeeId,['reopen_timecard'],client);
         if(!canReopen){
           await client.query('ROLLBACK');
           return res.status(403).json({error:'Reopen permission is required for a payroll-finalized timecard.'});
@@ -845,7 +846,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         ...period,
         reason: String(req.body.reason || '').trim() || null,
         reopened_finalized_timecard:Boolean(existingApproval?.payroll_finalized_at),
-      });
+      },client);
       return res.json({
         message: 'Timecard completed on behalf of employee and sent for supervisor review',
         approval: result.rows[0],

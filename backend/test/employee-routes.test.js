@@ -62,7 +62,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     async query(sql){
       const text=compact(sql);signingQueries.push(text);
       if(['BEGIN','COMMIT','ROLLBACK'].includes(text))return {rows:[]};
-      if(text.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))return {rows:[{id:7}]};
+      if(text.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE'))return {rows:[{id:7}]};
       if(text.startsWith('SELECT id FROM time_entries'))return {rows:[]};
       if(text.includes('FROM pay_period_approvals'))return {rows:[]};
       if(text.startsWith('INSERT INTO pay_period_approvals'))return {rows:[{id:1}]};
@@ -75,7 +75,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   let signingResponse=makeRes();
   await handlerFor(signingRouter,'post','/submit-timecard')({user:{id:7},body:{}},signingResponse);
   assert.strictEqual(signingResponse.statusCode,200);
-  assert(signingQueries.findIndex(q=>q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))
+  assert(signingQueries.findIndex(q=>q.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE'))
     <signingQueries.findIndex(q=>q.startsWith('SELECT id FROM time_entries')),
   'signing must lock the employee before checking for an open punch');
 
@@ -102,7 +102,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     getRequestedPayPeriod: async () => period,
     audit: async () => {},
     pool: {
-      async connect(){const read=this.query;return {async query(sql,args){const q=compact(sql);if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))return {rows:[{id:7}]};return read(sql,args);},release(){}};},
+      async connect(){const read=this.query;return {async query(sql,args){const q=compact(sql);if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE'))return {rows:[{id:7}]};return read(sql,args);},release(){}};},
       query: async () => ({ rows: [{ id: 1, employee_id: 99, clock_in: '2026-08-12T08:00:00Z' }] }),
     },
   });
@@ -128,7 +128,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     getRequestedPayPeriod: async () => period,
     audit: async () => {},
     pool: {
-      async connect(){const read=this.query;return {async query(sql,args){const q=compact(sql);if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))return {rows:[{id:7}]};return read(sql,args);},release(){}};},
+      async connect(){const read=this.query;return {async query(sql,args){const q=compact(sql);if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE'))return {rows:[{id:7}]};return read(sql,args);},release(){}};},
       query: async () => ({
         rows: [{
           id: 1,
@@ -165,7 +165,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     getRequestedPayPeriod: async () => period,
     audit: async (...args) => singleAudit.push(args),
     pool: {
-      async connect(){const read=this.query;return {async query(sql,args){const q=compact(sql);if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))return {rows:[{id:7}]};return read(sql,args);},release(){}};},
+      async connect(){const read=this.query;return {async query(sql,args){const q=compact(sql);if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};if(q.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE'))return {rows:[{id:7}]};return read(sql,args);},release(){}};},
       query: async (sql) => {
         const text = compact(sql);
         singleQueries.push(text);
@@ -201,7 +201,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
         const text = compact(sql);
         txQueries.push(text);
         if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [] };
-        if (text.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE')) return { rows: [{id:7}] };
+        if (text.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE')) return { rows: [{id:7}] };
         if (text.startsWith('SELECT id FROM time_entries')) return { rows: openRows };
         if (text.startsWith('SELECT * FROM pay_period_approvals')) return { rows: approvalRows };
         if (text.startsWith('UPDATE pay_period_approvals')) return { rows: [] };
@@ -255,7 +255,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
         const q = compact(sql);
         queries.push(q);
         if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(q)) return {rows:[]};
-        if (q.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE')) return {rows:[{id:7}]};
+        if (q.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE')) return {rows:[{id:7}]};
         if (q.includes('FROM pay_period_approvals')) return {rows:approval ? [approval] : []};
         if (q.startsWith('UPDATE pay_period_approvals')) return {rows:[]};
         throw new Error('Unexpected unlock query: '+q);

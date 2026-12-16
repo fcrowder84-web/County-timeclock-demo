@@ -10,7 +10,7 @@ const LOOKBACK_DAYS=31;
 const RETRY_MS=60*60*1000;
 const MAX_DAYS_PER_RUN=200;
 function generationEnabled(env=process.env){return env.RECURRING_GENERATION_ENABLED==='true';}
-async function processDay(pool,employeeId,day){
+async function processDay(pool,employeeId,day,{enforceRecoveryWindow=true}={}){
   const client=await pool.connect();
   try{
     await client.query('BEGIN');
@@ -19,15 +19,23 @@ async function processDay(pool,employeeId,day){
     await client.query("SET LOCAL statement_timeout='5s'");
     // All payroll mutation routes lock the employee first. Never take
     // countywide table locks. Skip immediately when this employee is busy.
-    const employee=(await client.query('SELECT id,active,is_active FROM employees WHERE id=$1 FOR UPDATE NOWAIT',[employeeId])).rows[0];
+    const employee=(await client.query('SELECT id,active,is_active FROM employees WHERE id=$1 FOR NO KEY UPDATE NOWAIT',[employeeId])).rows[0];
     if(!employee){await client.query('ROLLBACK');return {state:'skipped',reason:'employee_missing'};}
     const asOf=(await client.query('SELECT clock_timestamp() AS as_of')).rows[0].as_of;
+    const today=(await client.query("SELECT to_char($1::timestamptz AT TIME ZONE 'America/New_York','YYYY-MM-DD') AS today",[asOf])).rows[0].today;
+    if(enforceRecoveryWindow && day<shiftDate(today,-LOOKBACK_DAYS)){
+      await client.query('ROLLBACK');return {state:'review',reason:'outside_automatic_recovery_window',work_date:day};
+    }
     const plan=await loadDayPlan(client,employee,day,asOf);
     if(plan.state!=='candidate'){await client.query('COMMIT');return plan;}
     const cfg=(await client.query(`SELECT to_char(MAX(CASE WHEN key='pay_period_start_date' THEN value END)::date,'YYYY-MM-DD') AS anchor,
       MAX(CASE WHEN key='pay_period_length_days' THEN value END)::int AS days FROM settings`)).rows[0];
     const period=resolvePayPeriod({anchorDate:cfg.anchor,periodDays:cfg.days,targetDate:day});
     if(period.period_days!==14){await client.query('ROLLBACK');return {...plan,state:'review',reason:'unsupported_pay_period'};}
+    const writeToday=(await client.query("SELECT to_char(clock_timestamp() AT TIME ZONE 'America/New_York','YYYY-MM-DD') AS today")).rows[0].today;
+    if(enforceRecoveryWindow && day<shiftDate(writeToday,-LOOKBACK_DAYS)){
+      await client.query('ROLLBACK');return {...plan,state:'review',reason:'outside_automatic_recovery_window'};
+    }
     const result=await persistCandidate(client,{employeeId,plan});
     if(result.state==='generated'){
       // Verify the full existing payroll summary including historical caps
@@ -48,38 +56,69 @@ async function processDay(pool,employeeId,day){
   }finally{client.release();}
 }
 async function recordReview(pool,id,day,state,reason){
-  await pool.query(`INSERT INTO recurring_generation_reviews(employee_id,work_date,state,reason)
+  const client=await pool.connect();
+  try{
+    await client.query('BEGIN');
+    await client.query("SET LOCAL lock_timeout='500ms'");
+    await client.query("SET LOCAL statement_timeout='5s'");
+    await client.query(`INSERT INTO recurring_generation_reviews(employee_id,work_date,state,reason)
     VALUES($1,$2::date,$3,$4)
     ON CONFLICT(employee_id,work_date) DO UPDATE SET state=EXCLUDED.state,reason=EXCLUDED.reason,last_attempt_at=now()`,
     [id,day,state,reason]);
+    await client.query('COMMIT');
+  }catch(err){await client.query('ROLLBACK').catch(()=>{});throw err;}finally{client.release();}
 }
 async function runRecurringGeneration(pool,{enabled=generationEnabled(),process=processDay,log=console,record=recordReview}={}){
   if(!enabled)return {enabled:false,processed:0};
-  const {rows}=await pool.query(`WITH bounds AS (
+  // Bound historical discovery per employee, even after years of schedules.
+  // A new revision invalidates the cursor; completed chunks advance only when
+  // all eligible dates have durable review or ledger records.
+  const boundsSql=`WITH bounds AS (
     SELECT (now() AT TIME ZONE 'America/New_York')::date AS today
   ), first_dates AS (
-    SELECT employee_id,min(effective_date) AS first_date FROM recurring_schedule_revisions GROUP BY employee_id
+    SELECT employee_id,min(effective_date) AS first_date,max(id) AS revision_id
+    FROM recurring_schedule_revisions GROUP BY employee_id
+  ), chunks AS (
+    SELECT f.*,b.today,GREATEST(f.first_date,COALESCE(c.next_date,f.first_date)) AS chunk_start,
+      LEAST(b.today-$1::int-1,GREATEST(f.first_date,COALESCE(c.next_date,f.first_date))+30) AS chunk_end
+    FROM first_dates f CROSS JOIN bounds b
+    LEFT JOIN recurring_generation_scan_cursor c ON c.employee_id=f.employee_id AND c.revision_id=f.revision_id
+    JOIN employees e ON e.id=f.employee_id AND e.active AND e.is_active IS NOT FALSE
+  ), old_dates AS (
+    SELECT c.employee_id,d.day::date AS day FROM chunks c
+    CROSS JOIN LATERAL generate_series(c.chunk_start::timestamp,c.chunk_end::timestamp,interval '1 day') d(day)
+  ), eligible_old AS (
+    SELECT d.* FROM old_dates d JOIN LATERAL (
+      SELECT * FROM recurring_schedule_revisions r WHERE r.employee_id=d.employee_id AND r.effective_date<=d.day
+      ORDER BY r.effective_date DESC,r.id DESC LIMIT 1
+    ) r ON TRUE WHERE r.state='active' AND (r.end_date IS NULL OR r.end_date>=d.day)
+      AND EXTRACT(ISODOW FROM d.day)::smallint=ANY(r.days)
+  )`;
+  const {rows}=await pool.query(boundsSql+`, dates AS (
+    SELECT c.employee_id,d.day::date AS day FROM chunks c
+    CROSS JOIN LATERAL generate_series(GREATEST(c.first_date,c.today-$1::int)::timestamp,(c.today-1)::timestamp,interval '1 day') d(day)
+    UNION SELECT employee_id,day FROM eligible_old
+    UNION SELECT q.employee_id,q.work_date FROM recurring_generation_reviews q JOIN chunks c USING(employee_id)
+      WHERE q.work_date<c.today-$1::int AND q.state='skipped'
+      AND q.reason IN ('full_day_approved_leave','county_holiday')
   )
-  SELECT e.id AS employee_id,to_char(d.day,'YYYY-MM-DD') AS work_date,
-    (d.day::date<b.today-$1::int) AS outside_window
-  FROM first_dates f JOIN employees e ON e.id=f.employee_id
-  CROSS JOIN bounds b
-  CROSS JOIN LATERAL generate_series(f.first_date::timestamp,(b.today-1)::timestamp,interval '1 day') d(day)
+  SELECT d.employee_id,to_char(d.day,'YYYY-MM-DD') AS work_date,(d.day<b.today-$1::int) AS outside_window
+  FROM dates d CROSS JOIN bounds b
   JOIN LATERAL (
-    SELECT r.* FROM recurring_schedule_revisions r WHERE r.employee_id=e.id AND r.effective_date<=d.day::date
+    SELECT r.* FROM recurring_schedule_revisions r WHERE r.employee_id=d.employee_id AND r.effective_date<=d.day
     ORDER BY r.effective_date DESC,r.id DESC LIMIT 1
   ) r ON TRUE
-  LEFT JOIN recurring_generation_reviews q ON q.employee_id=e.id AND q.work_date=d.day::date
-  WHERE e.active=TRUE AND e.is_active IS NOT FALSE AND r.state='active'
-    AND (r.end_date IS NULL OR r.end_date>=d.day::date)
+  LEFT JOIN recurring_generation_reviews q ON q.employee_id=d.employee_id AND q.work_date=d.day
+  WHERE r.state='active' AND (r.end_date IS NULL OR r.end_date>=d.day)
     AND EXTRACT(ISODOW FROM d.day)::smallint=ANY(r.days)
-    AND NOT EXISTS (SELECT 1 FROM recurring_generation_days g WHERE g.employee_id=e.id AND g.work_date=d.day::date)
-    AND (d.day::date>=b.today-$1::int OR q.employee_id IS NULL
-      OR (q.state='skipped' AND q.reason='full_day_approved_leave'
+    AND NOT EXISTS (SELECT 1 FROM recurring_generation_days g WHERE g.employee_id=d.employee_id AND g.work_date=d.day)
+    AND (d.day>=b.today-$1::int OR q.employee_id IS NULL
+      OR (q.state='skipped' AND q.reason IN ('full_day_approved_leave','county_holiday')
         AND COALESCE((SELECT SUM(l.quarter_hours)*15 FROM leave_entries l
-          WHERE l.employee_id=e.id AND l.leave_date=d.day::date AND l.status='approved'),0)
+          WHERE l.employee_id=d.employee_id AND l.leave_date=d.day AND l.status='approved'
+          AND (q.reason<>'county_holiday' OR lower(l.leave_type)='holiday')),0)
           < EXTRACT(EPOCH FROM (r.clock_out-r.clock_in))/60-r.lunch_minutes))
-  ORDER BY q.last_attempt_at NULLS FIRST,outside_window,d.day,e.id
+  ORDER BY q.last_attempt_at NULLS FIRST,outside_window,d.day,d.employee_id
   LIMIT $2`,[LOOKBACK_DAYS,MAX_DAYS_PER_RUN]);
   const counts={enabled:true,processed:0,generated:0,review:0,blocked:0,skipped:0,retry:0,errors:0};
   for(const row of rows){
@@ -92,6 +131,29 @@ async function runRecurringGeneration(pool,{enabled=generationEnabled(),process=
     }catch(err){counts.errors++;log.error('Recurring generation failed',row.employee_id,row.work_date,err);
       try{await record(pool,row.employee_id,row.work_date,'error','generation_failed');}catch(recordErr){log.error('Could not persist recurring review',recordErr);}}
   }
+  // Bound cursor writes and never advance across a failed/missing review.
+  const cursorClient=await pool.connect();
+  try{
+    await cursorClient.query('BEGIN');
+    await cursorClient.query("SET LOCAL lock_timeout='500ms'");
+    await cursorClient.query("SET LOCAL statement_timeout='5s'");
+    await cursorClient.query(boundsSql+`
+      INSERT INTO recurring_generation_scan_cursor(employee_id,revision_id,next_date)
+      SELECT c.employee_id,c.revision_id,c.chunk_end+1 FROM chunks c
+      WHERE c.chunk_start<=c.chunk_end AND NOT EXISTS (
+        SELECT 1 FROM eligible_old d WHERE d.employee_id=c.employee_id
+        AND NOT EXISTS (SELECT 1 FROM recurring_generation_days g WHERE g.employee_id=d.employee_id AND g.work_date=d.day)
+        AND NOT EXISTS (SELECT 1 FROM recurring_generation_reviews q WHERE q.employee_id=d.employee_id AND q.work_date=d.day)
+      )
+      ORDER BY c.employee_id
+      ON CONFLICT(employee_id) DO UPDATE SET revision_id=EXCLUDED.revision_id,
+        next_date=CASE WHEN recurring_generation_scan_cursor.revision_id=EXCLUDED.revision_id
+        THEN GREATEST(recurring_generation_scan_cursor.next_date,EXCLUDED.next_date) ELSE EXCLUDED.next_date END
+      WHERE recurring_generation_scan_cursor.revision_id<=EXCLUDED.revision_id
+    `,[LOOKBACK_DAYS]);
+    await cursorClient.query('COMMIT');
+  }catch(err){await cursorClient.query('ROLLBACK').catch(()=>{});counts.errors++;log.error('Recurring scan cursor not advanced',err);}
+  finally{cursorClient.release();}
   log.info('Recurring generation run complete',counts);
   return counts;
 }

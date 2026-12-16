@@ -9,9 +9,9 @@ const {generationEnabled,runRecurringGeneration,LOOKBACK_DAYS,MAX_DAYS_PER_RUN}=
   assert.deepEqual(await runRecurringGeneration(noDb,{enabled:false}),{enabled:false,processed:0});
   const selected=[{employee_id:2,work_date:'2026-09-01',outside_window:true},{employee_id:2,work_date:'2026-12-10'},{employee_id:2,work_date:'2026-12-11'},{employee_id:3,work_date:'2026-12-11'}];
   const seen=[],recorded=[];
-  const pool={query:async(sql,args)=>{
+  const pool={connect:async()=>({query:async()=>({rows:[]}),release(){}}),query:async(sql,args)=>{
     assert(sql.includes('America/New_York'));
-    assert(sql.includes('b.today-1'));
+    assert(sql.includes('c.today-1'));
     assert(sql.includes('NOT EXISTS'));
     assert.deepEqual(args,[LOOKBACK_DAYS,MAX_DAYS_PER_RUN]);
     return {rows:selected};

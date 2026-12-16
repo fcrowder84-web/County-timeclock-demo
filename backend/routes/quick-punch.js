@@ -23,7 +23,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
                   CEIL(EXTRACT(EPOCH FROM (
                     GREATEST(clock_in,COALESCE(clock_out,clock_in))
                     + ($2::int * INTERVAL '1 second')
-                    - COALESCE($3::timestamptz,statement_timestamp())
+                    - (COALESCE($3::timestamptz,statement_timestamp()) AT TIME ZONE 'America/New_York')
                   )))
                 )::int
                 ELSE 0 END AS remaining_seconds,
@@ -387,7 +387,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       };
 
       await client.query('COMMIT');
-      await audit(req.user.id, 'void_time_entry', 'time_entry', entry.id, auditDetails);
+      await audit(req.user.id, 'void_time_entry', 'time_entry', entry.id, auditDetails,client);
       return res.json({
         message: managementSequenceEdit
           ? 'Punch voided and the remaining punches were safely re-paired. Original values remain in the audit trail.'
@@ -449,7 +449,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       await client.query('BEGIN');
       // Signing routes take the same employee row lock before checking for
       // open punches. Repeat state checks after GPS while holding that lock.
-      await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE', [req.user.id]);
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [req.user.id]);
       const punchAt = (await client.query('SELECT clock_timestamp() AS punch_at')).rows[0].punch_at;
       const finalLock = await currentTimecardLock(req.user.id, client, punchAt);
       if (finalLock.locked) {
@@ -484,7 +484,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       }
 
       const result = await client.query(
-        `INSERT INTO time_entries(employee_id,clock_in,status) VALUES($1,$2::timestamptz,'open') RETURNING *`,
+        `INSERT INTO time_entries(employee_id,clock_in,status) VALUES($1,$2::timestamptz AT TIME ZONE 'America/New_York','open') RETURNING *`,
         [req.user.id,punchAt],
       );
       await client.query('COMMIT');
@@ -545,16 +545,17 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       client=await pool.connect();
       await client.query('BEGIN');
       await lockEmployeeMutation(client,req.user.id);
-      const finalLock=await currentTimecardLock(req.user.id,client);
+      const punchAt=(await client.query('SELECT clock_timestamp() AS punch_at')).rows[0].punch_at;
+      const finalLock=await currentTimecardLock(req.user.id,client,punchAt);
       if(finalLock.locked){await client.query('ROLLBACK');return res.status(409).json({error:'This timecard has been signed and is locked.',code:'TIMECARD_LOCKED'});}
-      const finalCooldown=await punchCooldown(req.user.id,client);
+      const finalCooldown=await punchCooldown(req.user.id,client,punchAt);
       if(finalCooldown.active){await client.query('ROLLBACK');return cooldownResponse(res,finalCooldown);}
       const result = await client.query(
-        `UPDATE time_entries SET clock_out=NOW(),status='closed'
+        `UPDATE time_entries SET clock_out=$3::timestamptz AT TIME ZONE 'America/New_York',status='closed'
           WHERE id=$1 AND employee_id=$2 AND deleted_at IS NULL
             AND clock_out IS NULL AND pending_clock_out IS NULL
-            AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date RETURNING *`,
-        [openEntry.id, req.user.id],
+            AND clock_in::date=($3::timestamptz AT TIME ZONE 'America/New_York')::date RETURNING *`,
+        [openEntry.id, req.user.id,punchAt],
       );
       if (!result.rows.length){await client.query('ROLLBACK');return res.status(400).json({ error: 'You are not currently clocked in' });}
       await client.query('COMMIT');

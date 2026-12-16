@@ -107,7 +107,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
           effectiveDate = today.rows[0].work_date;
         }
 
-        const employee = await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE', [employeeId]);
+        const employee = await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [employeeId]);
         if (!employee.rows.length) {
           await client.query('ROLLBACK');
           return res.status(404).json({ error: 'Employee not found' });
@@ -164,7 +164,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
           next_effective_date: affected.nextEffectiveDate,
           affected_approval_ids: affected.approvals.map(item => item.id),
           reopened_approval_ids: approvalsToReopen.map(item => item.id),
-        });
+        },client);
         return res.json({ message: 'Forced lunch settings updated', effective_date: effectiveDate, employee: updated.rows[0] });
       } catch (err) {
         if (client) await client.query('ROLLBACK').catch(() => {});
@@ -208,7 +208,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
         await client.query('COMMIT');committed=true;
         await audit(req.user.id, 'request_forced_lunch_waiver', 'forced_lunch_waiver_request', inserted.rows[0].id, {
           employee_id: req.user.id, work_date: workDate, reason,
-        });
+        },client);
         return res.json({ message: 'Lunch removal request submitted', request_id: inserted.rows[0].id });
       } catch (err) {
         if (err.code === '23505') return res.status(409).json({ error: 'A lunch removal request is already pending for this date' });
@@ -257,7 +257,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
           employee_id:req.user.id,
           work_date:result.rows[0].work_date,
           reason,
-        });
+        },client);
         return res.json({message:'Lunch waiver request withdrawn',request:result.rows[0]});
       }catch(err){
         if(err.statusCode) return res.status(err.statusCode).json({error:err.message});
@@ -354,7 +354,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
         await audit(req.user.id, `${status}_forced_lunch_waiver_request`, 'forced_lunch_waiver_request', requestId, {
           employee_id: request.employee_id, work_date: request.work_date, review_note: reviewNote || null,
           affected_approval_id: approval?.id || null, approval_reopened: reopened,
-        });
+        },client);
         return res.json({ message: status === 'approved' ? 'Forced lunch removed for this date' : 'Lunch removal request denied' });
       } catch (err) {
         if (client) await client.query('ROLLBACK').catch(() => {});
@@ -384,7 +384,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
 
         client = await pool.connect();
         await client.query('BEGIN');
-        const employee = await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE', [employeeId]);
+        const employee = await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [employeeId]);
         if (!employee.rows.length) {
           await client.query('ROLLBACK');
           return res.status(404).json({ error: 'Employee not found' });
@@ -413,7 +413,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
 
         await audit(req.user.id, 'remove_forced_lunch', 'employee', employeeId, {
           work_date: workDate, reason, affected_approval_id: approval?.id || null, approval_reopened: reopened,
-        });
+        },client);
         return res.json({ message: 'Forced lunch removed for this date' });
       } catch (err) {
         if (client) await client.query('ROLLBACK').catch(() => {});

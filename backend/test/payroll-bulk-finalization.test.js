@@ -21,7 +21,7 @@ async function finalize({ extra = 5, pendingPunch = 0, allowed = true, reason = 
       if (q.includes('FROM employees e')) return { rows: [{ id: 2, first_name: 'Case', last_name: 'Worker' }] };
       if (q.includes('FROM employees WHERE id=ANY($1::int[])')) {
         assert.deepStrictEqual(args[0], [2]);
-        assert(q.includes('ORDER BY id FOR UPDATE'));
+        assert(q.includes('ORDER BY id FOR NO KEY UPDATE'));
         locked = true;
         return { rows: [{ id: 2 }] };
       }
@@ -35,7 +35,7 @@ async function finalize({ extra = 5, pendingPunch = 0, allowed = true, reason = 
       if (q.includes('FROM time_change_requests') || q.includes('FROM forced_lunch_waiver_requests')) return { rows: [{ count: 0 }] };
       if (q.includes('FROM leave_entries') && q.includes('COUNT(*)')) return { rows: [{ count: 0 }] };
       if (q.includes('SELECT weekly_hours_cap FROM employees')) return { rows: [{ weekly_hours_cap: 35 }] };
-      if (q.includes('SELECT clock_in,clock_out FROM time_entries')) { assert(locked); return { rows: entries }; }
+      if (q.includes('SELECT clock_in,clock_out,to_char(clock_in,')) { assert(locked); return { rows: entries }; }
       if (q.includes('FROM leave_entries')) return { rows: [] };
       if (q.includes('FROM forced_lunch_setting_history') || q.includes('FROM forced_lunch_waivers')) return { rows: [] };
       if (q.includes('FROM weekly_hours_cap_history')) return { rows: [{ employee_id: 2, effective_date_iso: '2026-10-05', weekly_hours_cap: 35 }] };

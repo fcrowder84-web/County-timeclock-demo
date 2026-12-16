@@ -21,8 +21,8 @@ const server=fs.readFileSync(path.resolve(__dirname,'..','server.js'),'utf8');
 const authSource=server.slice(server.indexOf('async function syncPortalUser(payload){'),server.indexOf('const PORTAL_DIRECTORY_URL='));
 const directorySource=server.slice(server.indexOf('async function upsertDirectoryEmployee(client,item){'),server.indexOf('async function syncPortalDirectory('));
 assert(authSource.includes("await client.query('BEGIN')"));
-assert(authSource.includes('FOR UPDATE'));
-assert(directorySource.includes('FOR UPDATE'));
+assert(authSource.includes('FOR NO KEY UPDATE'));
+assert(directorySource.includes('FOR NO KEY UPDATE'));
 
 function fakeDatabase(initialEmployees=[],{currentDate='2026-10-07',anchorDate='2026-09-14',approvals=[]}={}){
   let committed={employees:initialEmployees.map(row=>({...row})),history:[],approvals:structuredClone(approvals),nextId:10};

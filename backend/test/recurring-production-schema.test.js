@@ -7,7 +7,7 @@ const path=require('node:path');
 const {Pool}=require('pg');
 const {processDay,recordReview,runRecurringGeneration}=require('../lib/recurring-generation-job');
 const {findGeneration}=require('../lib/recurring-generation-store');
-const {recurringConflictDays,recurringPayrollReviewDays,unresolvedRecurringDays}=require('../lib/recurring-generation-conflicts');
+const {recurringConflictDays,recurringPayrollReviewDays,unresolvedRecurringDays,coverageNeedsReview}=require('../lib/recurring-generation-conflicts');
 const {replaceDayPunchSequence}=require('../lib/punch-sequence');
 const {createQuickPunchRouter}=require('../routes/quick-punch');
 const {createLeaveRouter}=require('../routes/leave');
@@ -17,6 +17,7 @@ const {createSupervisorRouter}=require('../routes/supervisor');
 const {installTimecardOverrides}=require('../routes/timecard-overrides');
 const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
 const express=require('express');
+const {loadExtraHoursSummary}=require('../lib/timecard-extra-approval');
 
 async function main(){
   const url=new URL(process.env.RECURRING_TEST_DATABASE_URL||'');
@@ -53,14 +54,14 @@ async function main(){
     const appUrl=new URL(url);appUrl.username='timeclock_app';appUrl.password='recurring-test-only';
     // Deliberately misconfigure the client session; generation must establish county time.
     app=new Pool({connectionString:appUrl.toString(),options:'-c timezone=UTC'});
-    const first=await processDay(app,2,'2026-11-18');
+    const first=await processDay(app,2,'2026-11-18',{enforceRecoveryWindow:false});
     assert.equal(first.state,'generated',JSON.stringify(first));
     const punches=await owner.query(`SELECT to_char(clock_in,'HH24:MI') AS ci,to_char(clock_out,'HH24:MI') AS co FROM time_entries WHERE employee_id=2 AND deleted_at IS NULL ORDER BY clock_in`);
     assert.equal(punches.rows[0].ci,'08:00');
     assert.equal(punches.rows.at(-1).co,'17:00');
     assert.equal(punches.rows.length,2);
     // Actual production-like timestamp-without-time-zone, FK and overlap rules.
-    assert.equal((await processDay(app,2,'2026-11-18')).reason,'already_processed');
+    assert.equal((await processDay(app,2,'2026-11-18',{enforceRecoveryWindow:false})).reason,'already_processed');
     const period={pay_period_start:'2026-11-16',pay_period_end:'2026-11-29'};
     assert.deepEqual(await recurringConflictDays(app,2,period),[]);
     // Review actual print/export handlers, not just the helper.
@@ -93,7 +94,7 @@ async function main(){
       await client.query('COMMIT');
     }catch(e){await client.query('ROLLBACK');throw e;}finally{client.release();}
     assert.equal((await findGeneration(app,2,'2026-11-18')).entry_ids.length,2);
-    assert.equal((await processDay(app,2,'2026-11-18')).reason,'already_processed');
+    assert.equal((await processDay(app,2,'2026-11-18',{enforceRecoveryWindow:false})).reason,'already_processed');
     assert.deepEqual(await recurringConflictDays(app,2,period),[]);
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM time_entry_audit')).rows[0].count,2);
     for(const url of ['/payroll/export-current-period','/payroll/print-timecards'])assert.equal((await output(url)).statusCode,200,'Corrected timecard should be available again');
@@ -107,10 +108,10 @@ async function main(){
     let unlock,notify;
     const held=new Promise(r=>{unlock=r;}),acquired=new Promise(r=>{notify=r;});
     const wrapped={connect:async()=>{const c=await liveApp.connect();return {
-      query:async(sql,args)=>{const result=await c.query(sql,args);if(sql.includes('FOR UPDATE NOWAIT')){notify();await held;}return result;},
+      query:async(sql,args)=>{const result=await c.query(sql,args);if(sql.includes('FOR NO KEY UPDATE NOWAIT')){notify();await held;}return result;},
       release:()=>c.release()
     };}};
-    const generation=processDay(wrapped,2,'2026-11-20');
+    const generation=processDay(wrapped,2,'2026-11-20',{enforceRecoveryWindow:false});
     await Promise.race([acquired,generation.then(r=>{throw Error('Generation exited before lock '+JSON.stringify(r));})]);
     try{
       const req={user:{id:3,first_name:'Test',permissions:['clock_in_out']},body:{location_status:'unavailable'},headers:{}};
@@ -126,7 +127,7 @@ async function main(){
         await Promise.race([route(punchRouter,'post','/clock-out')(req,outRes),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Unrelated clock-out blocked')),3000);t.unref();})]);
         assert.equal(outRes.statusCode,200,JSON.stringify(outRes.body));
       }
-      assert.equal((await processDay(liveApp,2,'2026-11-20')).reason,'concurrent_change_or_timeout');
+      assert.equal((await processDay(liveApp,2,'2026-11-20',{enforceRecoveryWindow:false})).reason,'concurrent_change_or_timeout');
     }finally{unlock();}
     assert.equal((await generation).state,'generated');
     // Exercise the real leave mutation route while it holds the same
@@ -134,20 +135,20 @@ async function main(){
     let releaseLeave,leaveLocked;
     const waitLeave=new Promise(r=>{releaseLeave=r;}),gotLeave=new Promise(r=>{leaveLocked=r;});
     const leavePool={connect:async()=>{const c=await liveApp.connect();return {
-      query:async(sql,args)=>{const result=await c.query(sql,args);if(sql==='SELECT id FROM employees WHERE id=$1 FOR UPDATE'){leaveLocked();await waitLeave;}return result;},
+      query:async(sql,args)=>{const result=await c.query(sql,args);if(sql==='SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE'){leaveLocked();await waitLeave;}return result;},
       release:()=>c.release()
     };},query:(...args)=>liveApp.query(...args)};
     const leaveRouter=createLeaveRouter({pool:leavePool,requireUser:noop,audit:async()=>{},canAccessEmployee:async()=>true,getRequestedPayPeriod:async()=>period,userHasAnyPermission:()=>true});
     const leaveRes=makeRes();
     const leaveWrite=route(leaveRouter,'post','/leave')({user:{id:2},body:{employee_id:2,leave_type:'vacation',start_date:'2026-11-23',end_date:'2026-11-23',hours:8}},leaveRes);
     await Promise.race([gotLeave,leaveWrite.then(()=>{throw Error('Leave route exited before lock '+JSON.stringify(leaveRes.body));})]);
-    try{assert.equal((await processDay(liveApp,2,'2026-11-23')).reason,'concurrent_change_or_timeout');}
+    try{assert.equal((await processDay(liveApp,2,'2026-11-23',{enforceRecoveryWindow:false})).reason,'concurrent_change_or_timeout');}
     finally{releaseLeave();}
     await leaveWrite;
     assert.equal(leaveRes.statusCode,201,JSON.stringify(leaveRes.body));
-    assert.notEqual((await processDay(liveApp,2,'2026-11-23')).state,'generated');
+    assert.notEqual((await processDay(liveApp,2,'2026-11-23',{enforceRecoveryWindow:false})).state,'generated');
     await owner.query("INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status,payroll_finalized_at) VALUES(2,'2026-11-16','2026-11-29','payroll_finalized',now())");
-    assert.equal((await processDay(app,2,'2026-11-19')).reason,'timecard_locked');
+    assert.equal((await processDay(app,2,'2026-11-19',{enforceRecoveryWindow:false})).reason,'timecard_locked');
     // No generated row does not mean payroll is complete. Simulate a long
     // outage: one scheduled day remains uncovered after manual work, an
     // audited skip and a full-day absence resolved the other three dates.
@@ -163,6 +164,7 @@ async function main(){
     const suppress=makeRes();
     await route(scheduleRouter,'post','/admin/recurring-schedules/:employeeId/suppress')({user:{id:1,app_admin_scope:'all'},params:{employeeId:'4'},body:{work_date:'2026-10-27',reason:'Authorized unpaid day'}},suppress);
     assert.equal(suppress.statusCode,201,JSON.stringify(suppress.body));
+    await owner.query("INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(4,'2026-10-29 08:00','2026-10-29 08:03','closed')");
     assert.deepEqual(await recurringConflictDays(app,4,past),[]);
     assert.deepEqual(await unresolvedRecurringDays(app,4,past),['2026-10-29']);
     assert.deepEqual(await unresolvedRecurringDays(app,3,past),[]);
@@ -188,7 +190,7 @@ async function main(){
     }
     // Restore the card to open, as staff would before correcting a signed card.
     await owner.query(`UPDATE pay_period_approvals SET status='returned_to_employee',employee_signed_at=NULL WHERE employee_id=4;
-      INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(4,'2026-10-29 08:00','2026-10-29 12:00','closed');`);
+      UPDATE time_entries SET clock_out='2026-10-29 12:00' WHERE employee_id=4 AND clock_in::date='2026-10-29';`);
     assert.deepEqual(await unresolvedRecurringDays(app,4,past),[]);
     const correctedSignoff=makeRes();await route(er,'post','/submit-timecard')({user:{id:4}},correctedSignoff);
     assert.equal(correctedSignoff.statusCode,200,JSON.stringify(correctedSignoff.body));
@@ -199,6 +201,62 @@ async function main(){
     await runRecurringGeneration(app,{enabled:true,log:{warn(){},info(){},error(){}},process:async()=>({state:'review',reason:'test only'})});
     const reopened=await owner.query("SELECT state,reason FROM recurring_generation_reviews WHERE employee_id=4 AND work_date='2026-10-28'");
     assert.deepEqual(reopened.rows,[{state:'review',reason:'outside_automatic_recovery_window'}]);
+    // Inactive employee with no other period records must remain in payroll.
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,active,is_active,access_removed_at)
+      VALUES(5,'Test','Inactive Schedule',10,false,false,'2026-10-29 17:00-04'),
+      (6,'Test','Evening',10,true,true,NULL),(7,'Test','Holiday',10,true,true,NULL);
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+      VALUES(5,1,'active','2026-10-29','2026-10-29',ARRAY[4]::smallint[],'08:00','16:00',0),
+      (7,1,'active','2026-11-26','2026-11-26',ARRAY[4]::smallint[],'08:00','16:00',0);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES
+       (6,'2026-11-22 19:00','2026-11-22 23:00','closed'),(6,'2026-11-29 19:00','2026-11-29 23:00','closed');`);
+    for(const url of ['/payroll/export-current-period','/payroll/print-timecards']){
+      const result=makeRes();await route(pastOutputs,'get',url)({user:{id:1}},result);
+      assert.equal(result.statusCode,409,JSON.stringify(result.body));
+      assert(result.body.recurring_conflicts.some(r=>r.employee_id===5&&r.dates.includes('2026-10-29')));
+    }
+    const bulk=makeRes();await route(pastOutputs,'post','/payroll/finalize-pay-period')({user:{id:1}},bulk);
+    assert.equal(bulk.statusCode,409,JSON.stringify(bulk.body));assert(bulk.body.blockers.some(b=>b.employee_id===5));
+    // Explicit Eastern date prevents Sunday evening punches shifting weeks.
+    const evening=await loadExtraHoursSummary(liveApp,6,period);
+    assert.equal(evening.summary.weeks[0].total_worked_hours,4);
+    assert.equal(evening.summary.weeks[1].total_worked_hours,4);
+    assert.deepEqual(await unresolvedRecurringDays(app,7,period),['2026-11-26']);
+    await owner.query("INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id) VALUES(7,'2026-11-26','holiday',32,'approved',1)");
+    assert.deepEqual(await unresolvedRecurringDays(app,7,period),[]);
+    // Generated day remains reviewable when changed lunch rules reduce pay.
+    await owner.query("INSERT INTO forced_lunch_setting_history(employee_id,effective_date,enabled,minutes) VALUES(2,'2026-11-20',true,90)");
+    assert((await unresolvedRecurringDays(app,2,period)).includes('2026-11-20'));
+    // Recovery cutoff: old dates must not generate, even when dispatched directly.
+    const expired=await processDay(app,5,'2026-10-29');
+    assert.equal(expired.reason,'outside_automatic_recovery_window');
+    assert.equal(await findGeneration(app,5,'2026-10-29'),null);
+    // A busy FK target cannot indefinitely stall the review write.
+    const heldEmployee=await owner.connect();
+    try{
+      await heldEmployee.query('BEGIN');await heldEmployee.query('SELECT id FROM employees WHERE id=5 FOR UPDATE');
+      await assert.rejects(Promise.race([recordReview(app,5,'2026-10-30','retry','busy'),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('review write stalled')),2500);t.unref();})]),e=>e.code==='55P03');
+      await recordReview(app,6,'2026-10-30','review','other employee progresses');
+    }finally{await heldEmployee.query('ROLLBACK');heldEmployee.release();}
+    // Small pool: scoped authorization must use the held read/lock client,
+    // never request a second slot. Two simultaneous outputs must complete.
+    const one=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York',max:1,connectionTimeoutMillis:1500});
+    try{
+      const scoped=createPayrollRouter({...shared,pool:one,recurringConflictCheck:recurringPayrollReviewDays,
+        canAccessEmployee:async(_user,id,_permissions,db)=>{assert(db,'scope check must use held client');return (await db.query('SELECT id FROM employees WHERE id=$1',[id])).rows.length>0;}});
+      const responses=await Promise.all(['/payroll/export-current-period','/payroll/print-timecards'].map(async url=>{const r=makeRes();await route(scoped,'get',url)({user:{id:1}},r);return r;}));
+      assert(responses.every(r=>r.statusCode===409),JSON.stringify(responses));
+    }finally{await one.end();}
+    // Cross-actor schedule saves need compatible key-share locks on actors.
+    const future=(await owner.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date+21,'YYYY-MM-DD') AS day")).rows[0].day;
+    const schedulePayload={state:'active',effective_date:future,days:[1,2,3,4,5],clock_in:'08:00',clock_out:'16:00',lunch_minutes:0};
+    const save=async(actor,id,expected)=>{const r=makeRes();await route(scheduleRouter,'post','/admin/recurring-schedules/:employeeId')({user:{id:actor,app_admin_scope:'all'},params:{employeeId:String(id)},body:{...schedulePayload,expected_revision_id:expected}},r);return r;};
+    const cross=await Promise.all([save(1,6,null),save(6,1,null)]);
+    assert(cross.every(r=>r.statusCode===201),JSON.stringify(cross));
+    await owner.query("INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status,employee_signed_at) VALUES(7,$1::date,$1::date+13,'employee_submitted',now())",[future]);
+    const priorRevision=(await owner.query('SELECT id::text AS id FROM recurring_schedule_revisions WHERE employee_id=7 ORDER BY id DESC LIMIT 1')).rows[0].id;
+    const lockedSchedule=await save(1,7,priorRevision);
+    assert.equal(lockedSchedule.statusCode,409,JSON.stringify(lockedSchedule.body));assert.match(lockedSchedule.body.error,/locked timecard/);
     console.log('Recurring generation repository-schema integration tests: PASS');
   }finally{if(liveApp)await liveApp.end();if(app)await app.end();await owner.end();}
 }

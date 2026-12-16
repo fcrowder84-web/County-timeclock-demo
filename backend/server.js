@@ -39,12 +39,12 @@ const { syncOrganizationalDepartmentHead } = require("./lib/department-head-sync
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 if (!process.env.PGPASSWORD) throw new Error("PGPASSWORD is required");
-const pool = new Pool({ user: process.env.PGUSER || "timeclock_user", host: process.env.PGHOST || "postgres", database: process.env.PGDATABASE || "county_timeclock", password: process.env.PGPASSWORD, port: Number(process.env.PGPORT || 5432), options: "-c timezone=America/New_York" });
+const pool = new Pool({ user: process.env.PGUSER || "timeclock_user", host: process.env.PGHOST || "postgres", database: process.env.PGDATABASE || "county_timeclock", password: process.env.PGPASSWORD, port: Number(process.env.PGPORT || 5432), options: "-c timezone=America/New_York", connectionTimeoutMillis: 10000 });
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_HOURS || 8) * 60 * 60 * 1000;
 const PORTAL_ISSUER = process.env.TIMECLOCK_SSO_ISSUER || "edgefield-employee-portal";
 const PORTAL_AUDIENCE = process.env.TIMECLOCK_SSO_AUDIENCE || "edgefield-timeclock";
 const sessionStore = createSessionStore({ ttlMs: SESSION_TTL_MS });
-async function audit(actorEmployeeId, action, targetType = null, targetId = null, details = null) { try { await pool.query(`INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details) VALUES($1,$2,$3,$4,$5)`, [actorEmployeeId || null, action, targetType, targetId == null ? null : String(targetId), details || null]); } catch (err) { console.error("Audit log error", err); } }
+async function audit(actorEmployeeId, action, targetType = null, targetId = null, details = null, db = pool) { try { await (db||pool).query(`INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details) VALUES($1,$2,$3,$4,$5)`, [actorEmployeeId || null, action, targetType, targetId == null ? null : String(targetId), details || null]); } catch (err) { console.error("Audit log error", err); } }
 async function getPayPeriodConfig() { const result = await pool.query(`SELECT MAX(CASE WHEN key = 'pay_period_start_date' THEN value END)::date AS anchor_date, MAX(CASE WHEN key = 'pay_period_length_days' THEN value END)::int AS period_days, CURRENT_DATE AS current_date FROM settings`); const config = result.rows[0]; if (!config?.anchor_date || !config?.period_days) throw new Error("Pay period settings are incomplete"); return config; }
 async function getPayPeriod(requestedStart = null) { const config = await getPayPeriodConfig(); return resolvePayPeriod({ anchorDate: config.anchor_date, periodDays: config.period_days, targetDate: config.current_date, requestedStart }); }
 async function getCurrentPayPeriod() { return getPayPeriod(); }
@@ -219,13 +219,13 @@ async function isDepartmentHead(user,departmentId=null){
   return (role==='department_head'||user?.is_department_head===true)
     && (!departmentId||Number(user.department_id)===Number(departmentId));
 }
-async function isAssignedEmployee(user,employeeId){const result=await pool.query(`SELECT 1 FROM supervisor_employee_assignments sea WHERE sea.employee_id=$1 AND sea.supervisor_employee_id=$2 AND sea.active=TRUE LIMIT 1`,[employeeId,user.id]);return result.rows.length>0;}
+async function isAssignedEmployee(user,employeeId,db=pool){const result=await db.query(`SELECT 1 FROM supervisor_employee_assignments sea WHERE sea.employee_id=$1 AND sea.supervisor_employee_id=$2 AND sea.active=TRUE LIMIT 1`,[employeeId,user.id]);return result.rows.length>0;}
 async function canManageTeamStructure(user,departmentId=null){
   return canManageTeamStructureScope(user,departmentId);
 }
 // Supervisor/dept-head scope is explicit. Permission grants no longer create
 // hidden structural assignments as a side effect of portal synchronization.
-async function canAccessEmployee(user,employeeId,actionPermissions=[]){
+async function canAccessEmployee(user,employeeId,actionPermissions=[],db=pool){
   const role=String(user?.role||'employee').toLowerCase();
   const requested=Array.isArray(actionPermissions)?actionPermissions.filter(Boolean):[];
   const isSelf=Number(user.id)===Number(employeeId);
@@ -263,7 +263,7 @@ async function canAccessEmployee(user,employeeId,actionPermissions=[]){
 
   if(role==='timeclock_manager'||role==='payroll') return true;
 
-  const target=await pool.query(
+  const target=await db.query(
     `SELECT department_id FROM employees WHERE id=$1 LIMIT 1`,
     [employeeId],
   );
@@ -281,7 +281,7 @@ async function canAccessEmployee(user,employeeId,actionPermissions=[]){
   // Employee is always self-only. Supervisor is assigned-employees-only.
   if(role==='employee') return false;
   if(role==='supervisor'){
-    return !isSelf && await isAssignedEmployee(user,employeeId);
+    return !isSelf && await isAssignedEmployee(user,employeeId,db);
   }
 
   return false;
@@ -309,6 +309,7 @@ async function syncPortalUser(payload){
   const client=await pool.connect();
   try{
     await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(84725,1)');
     let departmentId=null;
     if(payload.department_id){
       const byPortalId=await client.query(`SELECT id FROM departments WHERE portal_department_id=$1 LIMIT 1`,[payload.department_id]);
@@ -318,9 +319,9 @@ async function syncPortalUser(payload){
       const departmentResult=await client.query(`INSERT INTO departments(name,active,portal_department_id) VALUES($1,TRUE,$2) ON CONFLICT (name) DO UPDATE SET active=TRUE, portal_department_id=COALESCE(departments.portal_department_id,EXCLUDED.portal_department_id) RETURNING id`,[departmentName,payload.department_id||null]);
       departmentId=departmentResult.rows[0].id;
     }
-    let existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR UPDATE`,[payload.sub]);
+    let existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[payload.sub]);
     if(!existing.rows.length&&payload.employee_number){
-      existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR UPDATE`,[String(payload.employee_number)]);
+      existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(payload.employee_number)]);
     }
     let user;
     if(existing.rows.length){
@@ -362,9 +363,9 @@ async function upsertDirectoryEmployee(client,item){
   const appAdminScope=permissions.includes('app_admin')&&item.app_admin_scope==='all'?'all':'own';
   const role=resolveApplicationRole(item.timeclock_role,permissions);
   const capPresent=Object.prototype.hasOwnProperty.call(item,'weekly_hours_cap');
-  let existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR UPDATE`,[item.portal_user_id]);
+  let existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[item.portal_user_id]);
   if(!existing.rows.length&&item.employee_number){
-    existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR UPDATE`,[String(item.employee_number)]);
+    existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(item.employee_number)]);
   }
   if(existing.rows.length){
     const wasActive=existing.rows[0].active===true;
@@ -386,7 +387,9 @@ async function upsertDirectoryEmployee(client,item){
   }
   return {id:inserted.rows[0].id,activated:true};
 }
-async function syncPortalDirectory(trigger="scheduled"){if(portalSyncRunning)return{skipped:true,reason:"sync already running",lastPortalSync};if(!PORTAL_DIRECTORY_URL||!PORTAL_DIRECTORY_API_KEY)throw new Error("Portal directory sync is not configured");portalSyncRunning=true;let logId=null;let client=null;try{const log=await pool.query(`INSERT INTO portal_directory_sync_log(status) VALUES('running') RETURNING id`);logId=log.rows[0].id;const response=await fetch(PORTAL_DIRECTORY_URL,{headers:{"x-internal-api-key":PORTAL_DIRECTORY_API_KEY,accept:"application/json"},signal:AbortSignal.timeout(15000)});if(!response.ok)throw new Error(`Portal directory returned HTTP ${response.status}`);const body=await response.json();if(!body||!Array.isArray(body.employees))throw new Error("Portal directory response is missing the employees array; refusing destructive sync");const employees=body.employees;const ids=new Set();for(const item of employees){if(!item||!item.portal_user_id||!item.first_name||!item.last_name)throw new Error("Portal directory contains an incomplete employee record; refusing destructive sync");const id=String(item.portal_user_id);if(ids.has(id))throw new Error(`Portal directory contains duplicate portal_user_id ${id}`);ids.add(id);}client=await pool.connect();await client.query('BEGIN');const current=await client.query(`SELECT COUNT(*)::int AS count FROM employees WHERE auth_source='portal' AND active=TRUE`);const currentActive=Number(current.rows[0]?.count||0);if(currentActive>0&&employees.length===0)throw new Error("Portal directory returned zero employees while active Portal users exist; refusing mass deactivation");if(currentActive>=5&&employees.length<Math.ceil(currentActive*0.5))throw new Error(`Portal directory shrank from ${currentActive} active users to ${employees.length}; refusing automatic deactivation below 50% safety threshold`);let activated=0;for(const item of employees){const result=await upsertDirectoryEmployee(client,item);if(result.activated)activated+=1;}const removed=await client.query(`UPDATE employees SET active=FALSE,is_active=FALSE,portal_permissions='[]'::jsonb,access_removed_at=COALESCE(access_removed_at,NOW()),directory_sync_state='removed',last_portal_sync_at=NOW() WHERE auth_source='portal' AND active=TRUE AND NOT (portal_user_id::text = ANY($1::text[])) RETURNING id`,[Array.from(ids)]);if(removed.rows.length)await client.query('UPDATE department_heads SET active=FALSE WHERE active=TRUE AND employee_id=ANY($1::int[])',[removed.rows.map(row=>row.id)]);await client.query('COMMIT');client.release();client=null;const deactivated=removed.rowCount;lastPortalSync={at:new Date().toISOString(),trigger,received:employees.length,activated,deactivated,ok:true};await pool.query(`UPDATE portal_directory_sync_log SET completed_at=NOW(),status='success',received_count=$1,activated_count=$2,deactivated_count=$3 WHERE id=$4`,[employees.length,activated,deactivated,logId]);return lastPortalSync;}catch(err){if(client){await client.query('ROLLBACK').catch(()=>{});client.release();client=null;}lastPortalSync={at:new Date().toISOString(),trigger,ok:false,error:err.message};if(logId!=null)await pool.query(`UPDATE portal_directory_sync_log SET completed_at=NOW(),status='failed',error_message=$1 WHERE id=$2`,[err.message,logId]).catch(logErr=>console.error('Portal directory failure log error:',logErr.message));throw err;}finally{portalSyncRunning=false;}}
+async function syncPortalDirectory(trigger="scheduled"){if(portalSyncRunning)return{skipped:true,reason:"sync already running",lastPortalSync};if(!PORTAL_DIRECTORY_URL||!PORTAL_DIRECTORY_API_KEY)throw new Error("Portal directory sync is not configured");portalSyncRunning=true;let logId=null;let client=null;try{const log=await pool.query(`INSERT INTO portal_directory_sync_log(status) VALUES('running') RETURNING id`);logId=log.rows[0].id;const response=await fetch(PORTAL_DIRECTORY_URL,{headers:{"x-internal-api-key":PORTAL_DIRECTORY_API_KEY,accept:"application/json"},signal:AbortSignal.timeout(15000)});if(!response.ok)throw new Error(`Portal directory returned HTTP ${response.status}`);const body=await response.json();if(!body||!Array.isArray(body.employees))throw new Error("Portal directory response is missing the employees array; refusing destructive sync");const employees=body.employees;const ids=new Set();for(const item of employees){if(!item||!item.portal_user_id||!item.first_name||!item.last_name)throw new Error("Portal directory contains an incomplete employee record; refusing destructive sync");const id=String(item.portal_user_id);if(ids.has(id))throw new Error(`Portal directory contains duplicate portal_user_id ${id}`);ids.add(id);}client=await pool.connect();await client.query('BEGIN');await client.query('SELECT pg_advisory_xact_lock(84725,1)');const current=await client.query(`SELECT COUNT(*)::int AS count FROM employees WHERE auth_source='portal' AND active=TRUE`);const currentActive=Number(current.rows[0]?.count||0);if(currentActive>0&&employees.length===0)throw new Error("Portal directory returned zero employees while active Portal users exist; refusing mass deactivation");if(currentActive>=5&&employees.length<Math.ceil(currentActive*0.5))throw new Error(`Portal directory shrank from ${currentActive} active users to ${employees.length}; refusing automatic deactivation below 50% safety threshold`);await client.query(`SELECT id FROM employees WHERE (auth_source='portal' AND active=TRUE)
+ OR portal_user_id::text=ANY($1::text[]) OR (portal_user_id IS NULL AND employee_number=ANY($2::text[]))
+ ORDER BY id FOR NO KEY UPDATE`,[Array.from(ids),employees.filter(i=>i.employee_number).map(i=>String(i.employee_number))]);let activated=0;for(const item of employees){const result=await upsertDirectoryEmployee(client,item);if(result.activated)activated+=1;}const removed=await client.query(`UPDATE employees SET active=FALSE,is_active=FALSE,portal_permissions='[]'::jsonb,access_removed_at=COALESCE(access_removed_at,NOW()),directory_sync_state='removed',last_portal_sync_at=NOW() WHERE auth_source='portal' AND active=TRUE AND NOT (portal_user_id::text = ANY($1::text[])) RETURNING id`,[Array.from(ids)]);if(removed.rows.length)await client.query('UPDATE department_heads SET active=FALSE WHERE active=TRUE AND employee_id=ANY($1::int[])',[removed.rows.map(row=>row.id)]);await client.query('COMMIT');client.release();client=null;const deactivated=removed.rowCount;lastPortalSync={at:new Date().toISOString(),trigger,received:employees.length,activated,deactivated,ok:true};await pool.query(`UPDATE portal_directory_sync_log SET completed_at=NOW(),status='success',received_count=$1,activated_count=$2,deactivated_count=$3 WHERE id=$4`,[employees.length,activated,deactivated,logId]);return lastPortalSync;}catch(err){if(client){await client.query('ROLLBACK').catch(()=>{});client.release();client=null;}lastPortalSync={at:new Date().toISOString(),trigger,ok:false,error:err.message};if(logId!=null)await pool.query(`UPDATE portal_directory_sync_log SET completed_at=NOW(),status='failed',error_message=$1 WHERE id=$2`,[err.message,logId]).catch(logErr=>console.error('Portal directory failure log error:',logErr.message));throw err;}finally{portalSyncRunning=false;}}
 app.post('/admin/sync-portal-directory',requireUser,requireAnyPermission('app_admin'),async(req,res)=>{try{res.json(await syncPortalDirectory('manual'));}catch(err){res.status(502).json({error:err.message,last_sync:lastPortalSync});}});
 app.get('/admin/portal-sync-status',requireUser,requireAnyPermission('app_admin'),async(req,res)=>{const recent=await pool.query(`SELECT * FROM portal_directory_sync_log ORDER BY id DESC LIMIT 10`);res.json({configured:!!PORTAL_DIRECTORY_URL&&!!PORTAL_DIRECTORY_API_KEY,running:portalSyncRunning,last_sync:lastPortalSync,recent:recent.rows});});
 setTimeout(()=>syncPortalDirectory('startup').catch(err=>console.error('Portal directory startup sync failed:',err.message)),10000);setInterval(()=>syncPortalDirectory('scheduled').catch(err=>console.error('Portal directory scheduled sync failed:',err.message)),PORTAL_SYNC_INTERVAL_MINUTES*60*1000);

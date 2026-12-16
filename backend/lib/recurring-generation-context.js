@@ -12,7 +12,7 @@ async function loadDayPlan(client,employee,day,asOf){
   const approvals=(await client.query(`SELECT status,employee_signed_at,supervisor_approved_at,payroll_finalized_at FROM pay_period_approvals WHERE employee_id=$1 AND $2::date BETWEEN pay_period_start AND pay_period_end`,args)).rows;
   const entries=(await client.query(`SELECT id FROM time_entries WHERE employee_id=$1 AND clock_in<($2::date+INTERVAL '1 day')
     AND (clock_in>=$2::date OR clock_out>$2::date) LIMIT 1`,args)).rows;
-  const leaves=(await client.query(`SELECT status,quarter_hours FROM leave_entries WHERE employee_id=$1 AND leave_date=$2::date AND status IN ('pending','approved')`,args)).rows;
+  const leaves=(await client.query(`SELECT status,quarter_hours,leave_type FROM leave_entries WHERE employee_id=$1 AND leave_date=$2::date AND status IN ('pending','approved')`,args)).rows;
   const requests=(await client.query(`SELECT EXISTS(SELECT 1 FROM time_change_requests tcr LEFT JOIN time_entries te ON te.id=tcr.time_entry_id
     WHERE tcr.employee_id=$1 AND tcr.status='pending' AND (te.clock_in::date=$2::date OR tcr.requested_clock_in::date=$2::date OR tcr.requested_clock_out::date=$2::date)) AS correction,
     EXISTS(SELECT 1 FROM forced_lunch_waiver_requests WHERE employee_id=$1 AND work_date=$2::date AND status='pending') AS lunch`,args)).rows[0];

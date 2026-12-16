@@ -15,11 +15,11 @@ function setup({ cap = 35, approval = null, openPunch = false, allowed = true } 
   const client = {
     async query(sql, args) {
       if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql)) return { rows: [] };
-      if (sql.includes('FROM employees WHERE id=$1 FOR UPDATE')) return { rows: [{ id: 2 }] };
+      if (sql.includes('FROM employees WHERE id=$1 FOR NO KEY UPDATE')) return { rows: [{ id: 2 }] };
       if (sql.includes('SELECT weekly_hours_cap FROM employees')) return { rows: [{ weekly_hours_cap: cap }] };
       if (sql.includes('FROM pay_period_approvals')) return { rows: approval ? [approval] : [] };
       if (sql.includes('FROM time_entries') && sql.includes('clock_out IS NULL')) return { rows: openPunch ? [{ id: 1 }] : [] };
-      if (sql.includes('SELECT clock_in,clock_out FROM time_entries')) return { rows: worked };
+      if (sql.includes('SELECT clock_in,clock_out,to_char(clock_in,')) return { rows: worked };
       if (sql.includes('FROM leave_entries')) return { rows: [] };
       if (sql.includes('FROM time_change_requests')) return { rows: [] };
       if (sql.includes('FROM forced_lunch_waiver_requests')) return { rows: [] };

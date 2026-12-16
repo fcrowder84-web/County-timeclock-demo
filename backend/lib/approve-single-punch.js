@@ -124,7 +124,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
             clock_out: secondAt,
             self_approved: Number(req.user.id) === Number(request.employee_id),
             invalidated_approval_ids: invalidated.map((row) => row.id),
-          });
+          },client);
           return res.json({
             message: 'Both pending punches for this work period were approved',
             paired_request_ids: [request.id, companion.id],
@@ -167,7 +167,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
         inferred_punch_type: placed.inferred_punch_type,
         self_approved: Number(req.user.id) === Number(request.employee_id),
         invalidated_approval_ids: invalidated.map((row) => row.id),
-      });
+      },client);
       return res.json({
         message: `Punch approved and placed as ${placed.inferred_punch_type === 'clock_out' ? 'clock out' : 'clock in'}`,
         inferred_punch_type: placed.inferred_punch_type,

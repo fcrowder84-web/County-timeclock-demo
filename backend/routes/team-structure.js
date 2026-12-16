@@ -275,7 +275,7 @@ function createTeamStructureRouter({
         await audit(req.user.id, 'assign_supervisor', 'employee', employeeId, {
           supervisor_employee_id: supervisorEmployeeId,
           department_id: departmentId,
-        });
+        },client);
         return res.json({ message: 'Employee assigned to supervisor' });
       } catch (err) {
         if (client) await client.query('ROLLBACK').catch(() => {});

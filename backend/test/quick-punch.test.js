@@ -29,7 +29,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     const text = compact(sql);
     queries.push({ text, args });
     if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [] };
-    if (text.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE') || text.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries')) return { rows: [{id:7}] };
+    if (text.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE') || text.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries')) return { rows: [{id:7}] };
     if (text === 'SELECT clock_timestamp() AS punch_at') return { rows: [{punch_at:new Date('2026-08-20T12:00:00-04:00')}] };
     if (text === 'SELECT clock_timestamp() AS status_at') return { rows: [{status_at:new Date('2026-08-20T12:00:00-04:00')}] };
     if (text.includes('AS total_incomplete')) return { rows: [] };
@@ -50,7 +50,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     if (text.startsWith('UPDATE time_entries SET deleted_at=NOW()')) return { rows: [{ id: 9 }] };
     if (text.startsWith('UPDATE time_change_requests SET status=')) return { rows: [{ id: 44 }] };
     if (text.startsWith('INSERT INTO time_entries(employee_id,clock_in,clock_out,status)')) return { rows: [{ id: 55, employee_id: 8, clock_in: args[1], clock_out: args[2], status: args[2] ? 'closed' : 'open' }] };
-    if (text.startsWith('UPDATE time_entries SET clock_out=NOW()')) return { rows: [] };
+    if (text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz')) return { rows: [] };
     throw new Error(`unexpected query: ${text}`);
   }
 
@@ -135,9 +135,9 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   await handlerFor(router, 'post', '/clock-out')({ user: { id: 7, first_name: 'Pat' }, headers: { 'cf-connecting-ip': '64.139.245.9' }, body: { location_status: 'denied' } }, res);
   assert.strictEqual(res.statusCode, 400);
   assert.strictEqual(res.body.error, 'You are not currently clocked in');
-  const clockOutSql = queries.find((item) => item.text.startsWith('UPDATE time_entries SET clock_out=NOW()'))?.text || '';
+  const clockOutSql = queries.find((item) => item.text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz'))?.text || '';
   assert.match(clockOutSql, /AND clock_out IS NULL AND pending_clock_out IS NULL/);
-  assert.match(clockOutSql, /clock_in::date=\(NOW\(\) AT TIME ZONE 'America\/New_York'\)::date RETURNING \*/);
+  assert.match(clockOutSql, /clock_in::date=\(\$3::timestamptz AT TIME ZONE 'America\/New_York'\)::date RETURNING \*/);
 
   const lockedQueries = [];
   const lockedPool = {
@@ -180,14 +180,14 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   assert.strictEqual(res.statusCode, 409);
   assert.strictEqual(res.body.code, 'TIMECARD_LOCKED');
   assert(!lockedQueries.some((text) => text.startsWith('INSERT INTO time_entries')), 'locked card must not create a punch');
-  assert(!lockedQueries.some((text) => text.startsWith('UPDATE time_entries SET clock_out=NOW()')), 'locked card must not close a punch');
+  assert(!lockedQueries.some((text) => text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz')), 'locked card must not close a punch');
 
   const stalePool = {
     query: async (sql) => {
       const text = compact(sql);
       if (text.includes('FROM pay_period_approvals')) return { rows: [] };
       if (text.startsWith('SELECT id,clock_in,pending_clock_out')) return { rows: [{ id: 77, clock_in: '2026-08-19T12:00:00Z', pending_clock_out: '2026-08-19T17:00:00Z' }] };
-      if (text.startsWith('SELECT clock_in,clock_out FROM time_entries')) return { rows: [] };
+      if (text.startsWith('SELECT clock_in,clock_out,to_char(clock_in,')) return { rows: [] };
       throw new Error(`unexpected stale query: ${text}`);
     },
     connect: async () => { throw new Error('connect not expected'); },
@@ -219,7 +219,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
           cooldown_until: '2026-09-22T12:05:00Z',
         }] };
       }
-      if (text.startsWith('UPDATE time_entries SET clock_out=NOW()')) {
+      if (text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz')) {
         throw new Error('cooldown must block clock-out update');
       }
       throw new Error(`unexpected cooldown query: ${text}`);
@@ -241,7 +241,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   assert.strictEqual(res.body.code, 'PUNCH_COOLDOWN');
   assert.strictEqual(res.body.cooldown_seconds_remaining, 287);
   assert.match(res.body.error, /wait/i);
-  assert(!cooldownQueries.some((text) => text.startsWith('UPDATE time_entries SET clock_out=NOW()')));
+  assert(!cooldownQueries.some((text) => text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz')));
 
   // The same cooldown applies in the other direction: a recent clock-out
   // prevents an immediate new clock-in.
@@ -305,7 +305,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     query: async (sql) => {
       const text = compact(sql);
       if (text === 'BEGIN' || text === 'ROLLBACK') return { rows: [] };
-      if (text.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE')) return { rows: [{id:7}] };
+      if (text.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE')) return { rows: [{id:7}] };
       if (text === 'SELECT clock_timestamp() AS punch_at') return { rows: [{punch_at:new Date('2026-09-22T09:00:00-04:00')}] };
       if (text.includes('FROM pay_period_approvals')) return { rows: [] };
       if (text.startsWith('SELECT id,clock_in,pending_clock_out')) return { rows: [] };
@@ -330,7 +330,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       async query(sql){
         const text=compact(sql);order.push(text);
         if(['BEGIN','ROLLBACK'].includes(text))return {rows:[]};
-        if(text.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))return {rows:[{id:7}]};
+        if(text.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE'))return {rows:[{id:7}]};
         if(text==='SELECT clock_timestamp() AS punch_at')return {rows:[{punch_at:new Date('2026-10-18T09:00:00-04:00')}]};
         if(text.includes('FROM pay_period_approvals')){
           approvalReads++;
@@ -354,7 +354,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     assert.strictEqual(res.statusCode,409);
     assert.strictEqual(res.body.code,'TIMECARD_LOCKED');
     assert.strictEqual(approvalReads,2);
-    assert(order.some(text=>text.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE')));
+    assert(order.some(text=>text.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE')));
     assert(!order.some(text=>text.startsWith('INSERT INTO time_entries')));
   }
 
@@ -397,7 +397,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       async query(sql,args=[]){
         const text=compact(sql);dayQueries.push({text,args});
         if(['BEGIN','COMMIT','ROLLBACK'].includes(text))return {rows:[]};
-        if(text.startsWith('SELECT id FROM employees WHERE id=$1 FOR UPDATE'))return {rows:[{id:7}]};
+        if(text.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE'))return {rows:[{id:7}]};
         if(text==='SELECT clock_timestamp() AS punch_at')return {rows:[{punch_at:new Date('2026-10-18T00:01:00-04:00')}]};
         if(text==='SELECT clock_timestamp() AS status_at')return {rows:[{status_at:new Date('2026-10-18T00:01:00-04:00')}]};
         if(text.includes('FROM pay_period_approvals'))return {rows:[]};
@@ -421,9 +421,9 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
           todayOpen={id:90,clock_in:'2026-10-18T00:01:00-04:00',pending_clock_out:null};
           return {rows:[{...todayOpen,employee_id:7,clock_out:null}]};
         }
-        if(text.startsWith('UPDATE time_entries SET clock_out=NOW()')){
+        if(text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz')){
           assert.strictEqual(args[0],90,'clock-out must select today, not a historical open row');
-          assert.match(text,/clock_in::date=\(NOW\(\) AT TIME ZONE 'America\/New_York'\)::date/);
+          assert.match(text,/clock_in::date=\(\$3::timestamptz AT TIME ZONE 'America\/New_York'\)::date/);
           todayOpen=null;
           return {rows:[{id:90,employee_id:7,clock_in:'2026-10-18T00:01:00-04:00',clock_out:'2026-10-18T00:10:00-04:00'}]};
         }

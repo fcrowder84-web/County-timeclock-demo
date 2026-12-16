@@ -22,7 +22,7 @@ function installTimecardOverrides(router, {
       const period = await getRequestedPayPeriod(req);
       client = await pool.connect();
       await client.query('BEGIN');
-      await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE',[employeeId]);
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
       const approval = await client.query(
         `SELECT status,supervisor_approved_at,payroll_finalized_at FROM pay_period_approvals
           WHERE employee_id=$1 AND pay_period_start=$2::date AND pay_period_end=$3::date
@@ -85,7 +85,7 @@ function installTimecardOverrides(router, {
       const period=await getRequestedPayPeriod(req);
       client=await pool.connect();
       await client.query('BEGIN');
-      await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE',[employeeId]);
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
       const existing=await client.query(
         `SELECT * FROM pay_period_approvals WHERE employee_id=$1
           AND pay_period_start=$2::date AND pay_period_end=$3::date

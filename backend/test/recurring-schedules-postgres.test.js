@@ -25,7 +25,7 @@ async function main(){
     await owner.query(`
       CREATE ROLE timeclock_app LOGIN PASSWORD 'recurring-test-only';
       CREATE TABLE employees(id integer PRIMARY KEY,department_id integer,first_name text,last_name text,active boolean,is_active boolean);
-      ALTER TABLE employees ADD COLUMN weekly_hours_cap numeric;
+      ALTER TABLE employees ADD COLUMN weekly_hours_cap numeric, ADD COLUMN access_removed_at timestamptz;
       CREATE TABLE timeclock_audit_log(id serial PRIMARY KEY,actor_employee_id integer,action text,target_type text,target_id text,details jsonb);
       CREATE TABLE pay_period_approvals(employee_id integer,pay_period_start date,pay_period_end date,status text,employee_signed_at timestamptz,supervisor_approved_at timestamptz,payroll_finalized_at timestamptz);
       CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamptz,clock_out timestamptz,deleted_at timestamptz,notes text,status text,deleted_by_employee_id integer,deletion_reason text);
@@ -104,7 +104,7 @@ async function main(){
     assert.equal(byDate['2026-11-23'].calculated_work_minutes,480);
     assert.equal(byDate['2026-11-24'].reason,'full_day_approved_leave');
     assert.equal(byDate['2026-11-25'].reason,'partial_day_approved_leave');
-    assert.equal(byDate['2026-11-26'].reason,'county_holiday');
+    assert.equal(byDate['2026-11-26'].reason,'holiday_credit_needs_review');
     assert.equal(byDate['2026-11-30'].reason,'existing_or_voided_entry');
     assert.equal(byDate['2026-12-01'].reason,'timecard_locked');
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM time_entries')).rows[0].n,1);
@@ -114,7 +114,7 @@ async function main(){
       const c=await appPool.connect();
       try{
         await c.query('BEGIN');
-        await c.query('SELECT id FROM employees WHERE id=2 FOR UPDATE');
+        await c.query('SELECT id FROM employees WHERE id=2 FOR NO KEY UPDATE');
         const result=await persistCandidate(c,{employeeId:2,plan});
         await c.query('COMMIT');
         return result;
@@ -150,15 +150,15 @@ async function main(){
     const blocker=await owner.connect();
     try{
       await blocker.query('BEGIN');
-      await blocker.query('SELECT id FROM employees WHERE id=2 FOR UPDATE');
+      await blocker.query('SELECT id FROM employees WHERE id=2 FOR NO KEY UPDATE');
       await blocker.query("SELECT * FROM leave_entries WHERE employee_id=2 FOR UPDATE");
-      assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'concurrent_change_or_timeout');
+      assert.equal((await processDay(appPool,2,'2026-11-19',{enforceRecoveryWindow:false})).reason,'concurrent_change_or_timeout');
       assert.equal(await findGeneration(appPool,2,'2026-11-19'),null);
     }finally{await blocker.query('ROLLBACK');blocker.release();}
-    assert.equal((await processDay(appPool,2,'2026-11-19')).state,'generated');
+    assert.equal((await processDay(appPool,2,'2026-11-19',{enforceRecoveryWindow:false})).state,'generated');
     const jobRecord=await findGeneration(appPool,2,'2026-11-19');
     assert.equal(jobRecord.entry_ids.length,2);
-    assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'already_processed');
+    assert.equal((await processDay(appPool,2,'2026-11-19',{enforceRecoveryWindow:false})).reason,'already_processed');
     const period={pay_period_start:'2026-11-16',pay_period_end:'2026-11-29'};
     assert.deepEqual(await recurringConflictDays(appPool,2,period),[]);
     await owner.query("INSERT INTO leave_entries(employee_id,leave_date,status,quarter_hours) VALUES(2,'2026-11-19','approved',32)");
@@ -172,11 +172,11 @@ async function main(){
     }catch(e){await correction.query('ROLLBACK');throw e;}finally{correction.release();}
     assert.equal((await owner.query("SELECT count(*)::int AS n FROM time_entry_audit WHERE reason='Remove scheduled day after approved leave'")).rows[0].n,2);
     assert.deepEqual(await recurringConflictDays(appPool,2,period),[]);
-    assert.equal((await processDay(appPool,2,'2026-11-19')).reason,'already_processed');
-    assert.equal((await processDay(appPool,2,'2026-11-24')).reason,'full_day_approved_leave');
-    assert.equal((await processDay(appPool,2,'2026-12-01')).reason,'timecard_locked');
+    assert.equal((await processDay(appPool,2,'2026-11-19',{enforceRecoveryWindow:false})).reason,'already_processed');
+    assert.equal((await processDay(appPool,2,'2026-11-24',{enforceRecoveryWindow:false})).reason,'full_day_approved_leave');
+    assert.equal((await processDay(appPool,2,'2026-12-01',{enforceRecoveryWindow:false})).reason,'timecard_locked');
     // The normal cap-history calculation is a mandatory final check.
-    assert.equal((await processDay(appPool,2,'2026-11-13')).reason,'payroll_calculation_needs_review');
+    assert.equal((await processDay(appPool,2,'2026-11-13',{enforceRecoveryWindow:false})).reason,'payroll_calculation_needs_review');
     assert.equal(await findGeneration(appPool,2,'2026-11-13'),null);
     // Date suppression is explicit, permanent, scoped, and cannot touch generated rows.
     assert.equal((await call('/3/suppress','scoped',{work_date:'2026-11-18',reason:'Not working'})).status,403);
@@ -186,7 +186,7 @@ async function main(){
     assert.equal((await call('/2/suppress','global',{work_date:'2026-11-19',reason:'Already generated'})).status,409);
     const suppression=await call('/2/suppress','global',{work_date:'2026-11-18',reason:'Authorized one-day exception'});
     assert.equal(suppression.status,201);
-    assert.equal((await processDay(appPool,2,'2026-11-18')).reason,'intentionally_suppressed');
+    assert.equal((await processDay(appPool,2,'2026-11-18',{enforceRecoveryWindow:false})).reason,'intentionally_suppressed');
     assert.equal((await call('/2/suppress','global',{work_date:'2026-11-18',reason:'Repeat'})).status,409);
     assert.equal((await findGeneration(appPool,2,'2026-11-18')).entry_ids.length,0);
     assert.equal((await owner.query("SELECT count(*)::int AS n FROM timeclock_audit_log WHERE action='recurring_generation_suppressed'")).rows[0].n,1);

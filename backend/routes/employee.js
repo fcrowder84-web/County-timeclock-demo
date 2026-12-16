@@ -47,7 +47,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       const period = await getRequestedPayPeriod(req);
       await client.query('BEGIN');
       // Serialize signing with a normal clock-in for the same employee.
-      await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE', [req.user.id]);
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [req.user.id]);
 
       const openPunches = await client.query(
         `SELECT id
@@ -113,7 +113,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       }
 
       await client.query('COMMIT');
-      await audit(req.user.id, 'submit_timecard', 'employee', req.user.id, period);
+      await audit(req.user.id, 'submit_timecard', 'employee', req.user.id, period,client);
       return res.json({ message: 'Timecard submitted successfully' });
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
@@ -132,7 +132,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       const period = await getRequestedPayPeriod(req);
       client = await pool.connect();
       await client.query('BEGIN');
-      await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE', [req.user.id]);
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [req.user.id]);
       const existingResult = await client.query(
         `SELECT id,status,employee_signed_at,supervisor_approved_at,payroll_finalized_at
            FROM pay_period_approvals
@@ -156,7 +156,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       await audit(req.user.id, 'employee_unlock_timecard', 'employee', req.user.id, {
         pay_period_start: period.pay_period_start,
         pay_period_end: period.pay_period_end,
-      });
+      },client);
       return res.json({ message: 'Timecard unlocked; please sign again when finished.' });
     } catch (err) {
       if (client) await client.query('ROLLBACK').catch(() => {});
@@ -515,7 +515,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
           await client.query('COMMIT');committed=true;
           await audit(req.user.id, 'request_single_punch', 'time_change_request', inserted.rows[0].id, {
             requested_punch: requestedPunch,
-          });
+          },client);
           return res.json({
             message: 'Punch request received and waiting for supervisor approval',
             request_id: inserted.rows[0].id,
@@ -592,7 +592,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
           time_entry_id: entryId,
           requested_clock_in: requestedClockIn,
           requested_clock_out: requestedClockOut,
-        });
+        },client);
         return res.json({
           message: hasEntryId ? 'Time change request submitted' : 'Missing time request submitted',
           request_id: inserted.rows[0].id,
@@ -676,7 +676,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
           employee_id:req.user.id,
           time_entry_id:request.time_entry_id,
           reason,
-        });
+        },client);
         return res.json({message:'Change request withdrawn',request:archived.rows[0]});
       }catch(err){
         await client.query('ROLLBACK').catch(()=>{});
@@ -705,7 +705,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         if(!payrollOverride){const unlocked=!approval?.supervisor_approved_at&&!approval?.payroll_finalized_at&&(!approval||['open','returned_to_employee','employee_submitted'].includes(approval.status));if(!unlocked){await client.query('ROLLBACK');return res.status(409).json({error:'This timecard is locked for supervisor editing. Return it to the correct stage before changing punches.'});}}
         const affected=await requireReopenForFinalized({db:client,user:req.user,employeeId,timestamps:[workDate+' 12:00:00'],canAccessEmployee});
         const result=await replaceDayPunchSequence({client,employeeId,workDate,punches:normalized,actorEmployeeId:req.user.id,reason});const invalidated=await invalidateApprovals(client,affected);await client.query('COMMIT');
-        await audit(req.user.id,'replace_day_punches','employee',employeeId,{work_date:workDate,punches:normalized,reason,invalidated_approval_ids:invalidated.map(r=>r.id)});return res.json({message:'Day punches updated',entries:result.entries});
+        await audit(req.user.id,'replace_day_punches','employee',employeeId,{work_date:workDate,punches:normalized,reason,invalidated_approval_ids:invalidated.map(r=>r.id)},client);return res.json({message:'Day punches updated',entries:result.entries});
       }catch(err){await client.query('ROLLBACK').catch(()=>{});if(err.statusCode)return res.status(err.statusCode).json({error:err.message});if(err.code==='23P01')return res.status(409).json({error:'The final punch sequence overlaps another time entry.'});if(err.code==='23505')return res.status(409).json({error:'The final punch sequence conflicts with another open punch for this employee.'});console.error(err);return res.status(500).json({error:'Unable to update day punches'});}finally{client.release();}
     });
 
@@ -793,7 +793,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
             employee_id: employeeId,
             reason,
             invalidated_approval_ids:invalidated.map(row=>row.id),
-          });
+          },client);
           return res.json({ message: 'Time entry added', entry: result.rows[0] });
         }
 
@@ -811,7 +811,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
           inferred_punch_type: placed.inferred_punch_type,
           reason,
           invalidated_approval_ids: invalidated.map((row) => row.id),
-        });
+        },client);
         return res.json({
           message: `Punch added as ${placed.inferred_punch_type === 'clock_out' ? 'clock out' : 'clock in'}`,
           inferred_punch_type: placed.inferred_punch_type,

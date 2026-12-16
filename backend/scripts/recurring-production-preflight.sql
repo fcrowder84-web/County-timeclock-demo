@@ -31,7 +31,7 @@ BEGIN
   SELECT string_agg(v.table_name||'.'||v.column_name,', ') INTO missing
   FROM (VALUES
     ('employees','id','integer'),('employees','active','boolean'),('employees','is_active','boolean'),
-    ('employees','department_id','integer'),('employees','weekly_hours_cap','numeric'),
+    ('employees','department_id','integer'),('employees','access_removed_at','timestamp with time zone'),('employees','weekly_hours_cap','numeric'),
     ('time_entries','id','integer'),('time_entries','clock_in','timestamp without time zone'),
     ('time_entries','clock_out','timestamp without time zone'),('time_entries','deleted_at','timestamp with time zone'),
     ('time_entries','pending_clock_in','timestamp without time zone'),('time_entries','pending_clock_out','timestamp without time zone'),
