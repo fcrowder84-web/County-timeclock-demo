@@ -62,6 +62,13 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
     });
   }
 
+  function isEmployeeTimecardLocked(approval) {
+    if (!approval) return false;
+    return Boolean(approval.supervisor_approved_at || approval.payroll_finalized_at
+      || ['supervisor_approved', 'payroll_finalized', 'finalized', 'employee_submitted'].includes(approval.status)
+      || (approval.employee_signed_at && approval.status !== 'returned_to_employee'));
+  }
+
   async function currentTimecardLock(employeeId, db = pool, at = null) {
     const result = await db.query(
       `SELECT id,status,employee_signed_at,supervisor_approved_at,payroll_finalized_at
@@ -75,10 +82,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
     const approval = result.rows[0] || null;
     return {
       approval,
-      locked: Boolean(
-        approval?.employee_signed_at
-        && approval.status !== 'returned_to_employee'
-      ),
+      locked: isEmployeeTimecardLocked(approval),
     };
   }
 
@@ -288,7 +292,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       );
       const approval = approvalResult.rows[0] || null;
 
-      if (Number(req.user.id) === Number(entry.employee_id) && approval?.employee_signed_at && approval.status !== 'returned_to_employee') {
+      if (Number(req.user.id) === Number(entry.employee_id) && isEmployeeTimecardLocked(approval)) {
         await client.query('ROLLBACK');
         return res.status(409).json({
           error: 'This timecard is signed and locked. It must be returned to you before you can delete a punch.',
