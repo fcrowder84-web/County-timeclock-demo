@@ -369,6 +369,8 @@ function createPayrollRouter({
           });
         }
 
+        const invalidExtras=employeeIds.filter(id=>summaries[id]?.period.cap_extra_invalid);
+        if(invalidExtras.length)throw Object.assign(new Error('Payroll output blocked: approved extra hours exceed cap-disallowed work for employee IDs '+invalidExtras.join(', ')),{statusCode:409});
         if(client)await client.query('COMMIT');
         return res.json({
           pay_period_start:period.pay_period_start,
@@ -536,6 +538,8 @@ function createPayrollRouter({
           });
         }
 
+        const invalidExtras=employeeIds.filter(id=>summaries[id]?.period.cap_extra_invalid);
+        if(invalidExtras.length)throw Object.assign(new Error('Payroll output blocked: approved extra hours exceed cap-disallowed work for employee IDs '+invalidExtras.join(', ')),{statusCode:409});
         if(client)await client.query('COMMIT');
         return res.json({
           pay_period_start:period.pay_period_start,
@@ -568,6 +572,10 @@ function createPayrollRouter({
         client=await pool.connect();
         await client.query('BEGIN');
         await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
+        if(!(await canAccessEmployee(req.user,employeeId,['finalize_timecard'],client))){
+          await client.query('ROLLBACK');
+          return res.status(403).json({error:'Employee scope changed; refresh and retry'});
+        }
         const state=await finalizationState(client,employeeId,period,{lock:true,recurringConflictCheck});
         if(state.approval?.payroll_finalized_at||state.approval?.status==='payroll_finalized'){
           await client.query('ROLLBACK');
@@ -659,6 +667,13 @@ function createPayrollRouter({
           'SELECT id FROM employees WHERE id=ANY($1::int[]) ORDER BY id FOR NO KEY UPDATE',
           [authorized.map(employee=>employee.id).sort((a,b)=>a-b)],
         );
+
+        for(const employee of authorized){
+          if(!(await canAccessEmployee(req.user,employee.id,['finalize_pay_period'],client))){
+            await client.query('ROLLBACK');
+            return res.status(403).json({error:'Employee scope changed; refresh and retry'});
+          }
+        }
 
         const bulkReviews=recurringConflictCheck?.batch?await recurringConflictCheck.batch(client,authorized.map(e=>Number(e.id)),period):null;
         const effectiveCheck=bulkReviews?async(_db,id)=>bulkReviews.get(Number(id))||[]:recurringConflictCheck;
