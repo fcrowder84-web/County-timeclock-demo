@@ -793,6 +793,57 @@ async function main(){
     assert.equal((await owner.query("SELECT count(*)::int AS n FROM recurring_generation_reviews WHERE employee_id=100 AND work_date='2026-01-01'")).rows[0].n,1);
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM recurring_generation_days WHERE employee_id>=100')).rows[0].n,0,'No historical auto backfill');
     assert.equal((await owner.query("SELECT count(*)::int AS n FROM (SELECT employee_id,work_date FROM recurring_generation_reviews GROUP BY employee_id,work_date HAVING count(*)>1) dup")).rows[0].n,0);
+    {
+    // Ordinary correction routes must preserve verified endpoints after request
+    // storage and approval (no recurring schedule required).
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES
+      (26,'Test','Linked correction',10),(27,'Test','Independent request',10),(28,'Test','Overnight',10);
+      INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source)
+        SELECT id,'2026-10-19',NULL,'synthetic-test' FROM employees WHERE id IN (26,27,28);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,clock_in_instant,clock_out_instant,status) VALUES
+        (26,'2026-11-01 01:45','2026-11-01 02:15','2026-11-01 05:45Z','2026-11-01 07:15Z','closed'),
+        (28,'2026-10-31 23:00','2026-11-01 01:00','2026-11-01 03:00Z','2026-11-01 05:00Z','closed');`);
+    const testEmployee=createEmployeeRouter(shared),testSupervisor=createSupervisorRouter(shared);
+    const manager={id:1,role:'admin',app_admin_scope:'all',permissions:['app_admin']};
+    const callCorrection=async(router,path,user,body)=>{
+      const r=makeRes();await route(router,'post',path)({user,body},r);return r;
+    };
+    const linkedId=(await owner.query('SELECT id FROM time_entries WHERE employee_id=26')).rows[0].id;
+    const linkedBody={time_entry_id:linkedId,requested_clock_out:'2026-11-01 01:15-05:00',employee_reason:'Verified actual clock-out'};
+    const ambiguous=await callCorrection(testEmployee,'/employee/request-time-change',{id:26},{...linkedBody,requested_clock_out:'2026-11-01 01:15'});
+    assert.equal(ambiguous.statusCode,409,JSON.stringify(ambiguous.body));
+    const requested=await callCorrection(testEmployee,'/employee/request-time-change',{id:26},linkedBody);
+    assert.equal(requested.statusCode,200,JSON.stringify(requested.body));
+    const saved=(await owner.query('SELECT requested_clock_out_instant FROM time_change_requests WHERE id=$1',[requested.body.request_id])).rows[0];
+    assert.equal(saved.requested_clock_out_instant.toISOString(),'2026-11-01T06:15:00.000Z');
+    const approvals=await Promise.all([1,2].map(()=>callCorrection(testSupervisor,'/supervisor/approve-change-request',manager,{request_id:requested.body.request_id})));
+    assert.deepEqual(approvals.map(r=>r.statusCode).sort(),[200,409]);
+    const accepted=approvals.find(r=>r.statusCode===200);
+    assert.equal(accepted.statusCode,200,JSON.stringify(accepted.body));
+    assert.equal(accepted.body.entry.clock_in_instant.toISOString(),'2026-11-01T05:45:00.000Z');
+    assert.equal(accepted.body.entry.clock_out_instant.toISOString(),'2026-11-01T06:15:00.000Z');
+    assert.equal((await loadExtraHoursSummary(app,26,past)).summary.period.total_worked_hours,0.5);
+    const direct=await callCorrection(testSupervisor,'/supervisor/edit-time-entry',manager,{time_entry_id:linkedId,new_clock_in:'2026-11-01 01:45:00',new_clock_out:'2026-11-01 01:30-05:00',reason:'Verified later clock out'});
+    assert.equal(direct.statusCode,200,JSON.stringify(direct.body));
+    assert.equal(direct.body.entry.clock_in_instant.toISOString(),'2026-11-01T05:45:00.000Z');
+    assert.equal(direct.body.entry.clock_out_instant.toISOString(),'2026-11-01T06:30:00.000Z');
+    assert.equal((await loadExtraHoursSummary(app,26,past)).summary.period.total_worked_hours,0.75);
+    for(const offset of ['-04:00','-05:00']){
+      const single=await callCorrection(testEmployee,'/employee/request-time-change',{id:27},{requested_punch:'2026-11-01 01:30'+offset,employee_reason:'Verified independent event'});
+      assert.equal(single.statusCode,200,JSON.stringify(single.body));
+    }
+    const singleId=(await owner.query('SELECT id FROM time_change_requests WHERE employee_id=27 ORDER BY id LIMIT 1')).rows[0].id;
+    const paired=await callCorrection(testEmployee,'/supervisor/approve-single-punch',manager,{request_id:singleId});
+    assert.equal(paired.statusCode,200,JSON.stringify(paired.body));
+    assert.equal((await loadExtraHoursSummary(app,27,past)).summary.period.total_worked_hours,1);
+    const overnight=await callCorrection(testEmployee,'/supervisor/replace-day-punches',manager,{employee_id:28,work_date:'2026-10-31',punches:['2026-10-31 01:00','2026-10-31 23:00'],reason:'Unsafe day editor'});
+    assert.equal(overnight.statusCode,409,JSON.stringify(overnight.body));
+    assert.match(overnight.body.error,/overnight/i);
+    assert.equal((await loadExtraHoursSummary(app,28,past)).summary.period.total_worked_hours,2);
+    assert.equal((await owner.query('SELECT count(*)::int n FROM time_entry_audit a JOIN time_entries e ON e.id=a.time_entry_id WHERE e.employee_id=28')).rows[0].n,0);
+    const gap=await callCorrection(testEmployee,'/supervisor/add-time-entry',manager,{employee_id:28,clock_in:'2026-03-08 02:15',clock_out:'2026-03-08 04:00',reason:'Nonexistent time'});
+    assert.equal(gap.statusCode,409,JSON.stringify(gap.body));
+    }
     console.log('Recurring generation repository-schema integration tests: PASS');
   }finally{if(liveApp)await liveApp.end();if(app)await app.end();await owner.end();}
 }

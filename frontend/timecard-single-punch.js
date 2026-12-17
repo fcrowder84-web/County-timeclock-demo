@@ -30,7 +30,7 @@
     if(!r||r.status!=="pending")return[];
     const actual=actualPunchTimes();
     const events=[];
-    [r.requested_clock_in,r.requested_clock_out].forEach(v=>{
+    [r.requested_clock_in_instant||r.requested_clock_in,r.requested_clock_out_instant||r.requested_clock_out].forEach(v=>{
       if(!v)return;
       if(actual.some(a=>sameInstant(a,v)))return;
       if(events.some(e=>sameInstant(e.ts,v)))return;

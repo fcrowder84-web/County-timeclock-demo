@@ -1,45 +1,6 @@
 'use strict';
 
-// Keep wall timestamps separate from absolute instants throughout re-pairing.
-const eastern = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
-});
-function easternWall(date) {
-  const p = Object.fromEntries(eastern.formatToParts(date).map(x => [x.type,x.value]));
-  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}.${String(date.getUTCMilliseconds()).padStart(3,'0')}`;
-}
-function punchError(message,statusCode=409) { return Object.assign(new Error(message),{statusCode}); }
-function wallInput(value) {
-  // pg returns timestamp WITHOUT time zone as a local Date, not an instant.
-  if (value instanceof Date) {
-    const p=n=>String(n).padStart(2,'0');
-    return `${value.getFullYear()}-${p(value.getMonth()+1)}-${p(value.getDate())} ${p(value.getHours())}:${p(value.getMinutes())}:${p(value.getSeconds())}.${String(value.getMilliseconds()).padStart(3,'0')}`;
-  }
-  return String(value||'');
-}
-function parsePunchEvent(value) {
-  const m=wallInput(value).match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})?$/);
-  if(!m) throw punchError('Valid punch date and time are required',400);
-  const wall=`${m[1]} ${m[2]}:${m[3]||'00'}.${(m[4]||'').padEnd(3,'0')}`;
-  const candidates=['-04:00','-05:00'].map(offset=>new Date(wall.replace(' ','T')+offset))
-    .filter(d=>Number.isFinite(+d)&&easternWall(d)===wall);
-  if(m[5]) {
-    const instant=new Date(wall.replace(' ','T')+m[5]);
-    if(!Number.isFinite(+instant)||!candidates.some(d=>+d===+instant))
-      throw punchError('Punch offset does not match the selected Eastern wall time');
-    return {timestamp:wall,instant};
-  }
-  if(candidates.length!==1) throw punchError('Ambiguous or nonexistent Eastern punch time; specify the actual offset (-04:00 or -05:00)');
-  return {timestamp:wall,instant:candidates[0]};
-}
-function parsePunchTimestamp(value) { return parsePunchEvent(value).instant; }
-function retained(entry,kind) {
-  const timestamp=entry[kind+'_wall']||wallInput(entry[kind]);
-  const verified=entry[kind+'_instant'];
-  if(verified) return {timestamp:easternWall(new Date(verified)),instant:new Date(verified)};
-  return parsePunchEvent(timestamp);
-}
+const {parsePunchEvent,parsePunchTimestamp,retained,wallInput,WALL_COLUMNS,assertSameDayEntries,resolveEndpoint}=require('./punch-timestamps');
 function eventPair(events,i) {
   return {clock_in:events[i].timestamp,clock_out:events[i+1]?.timestamp||null,
     clock_in_instant:events[i].instant,clock_out_instant:events[i+1]?.instant||null};
@@ -49,7 +10,6 @@ function changedPair(row,next) {
     Boolean(row.clock_out)!==Boolean(next.clock_out) ||
     (row.clock_out && +retained(row,'clock_out').instant!==+next.clock_out_instant);
 }
-const WALL_COLUMNS = "*,to_char(clock_in,'YYYY-MM-DD HH24:MI:SS.MS') AS clock_in_wall,to_char(clock_out,'YYYY-MM-DD HH24:MI:SS.MS') AS clock_out_wall";
 
 async function insertPunchIntoSequence({
   client,
@@ -58,8 +18,9 @@ async function insertPunchIntoSequence({
   actorEmployeeId,
   reason,
   ignoreRequestId = null,
+  punchInstant = null,
 }) {
-  const parsedPunch = parsePunchEvent(punchAt);
+  const parsedPunch = resolveEndpoint(punchAt,null,'clock_in',punchInstant);
   punchAt=parsedPunch.timestamp;
 
   const entriesResult = await client.query(
@@ -73,6 +34,7 @@ async function insertPunchIntoSequence({
     [employeeId, punchAt],
   );
   const entries = entriesResult.rows;
+  assertSameDayEntries(entries,punchAt.slice(0,10));
 
   if (entries.length) {
     const entryIds = entries.map((row) => Number(row.id));
@@ -204,6 +166,7 @@ async function removePunchFromSequence({ client, employeeId, timeEntryId, punchK
     [employeeId, target.clock_in_wall||wallInput(target.clock_in)],
   );
   const entries=entriesResult.rows;
+  assertSameDayEntries(entries,wallInput(target.clock_in_wall||target.clock_in).slice(0,10));
   const events=[];
   for (const entry of entries) {
     events.push({ ...retained(entry,'clock_in'),source_entry_id:Number(entry.id),source_kind:'in'});
@@ -255,6 +218,7 @@ async function replaceDayPunchSequence({ client, employeeId, workDate, punches, 
   const events=punches.map(parsePunchEvent).sort((a,b)=>a.instant-b.instant);
   for(let i=0;i<events.length;i+=1){ if(!events[i].timestamp.startsWith(workDate+' ')){const e=new Error('All punches must be on the selected work date');e.statusCode=400;throw e;} if(i&&+events[i].instant===+events[i-1].instant){const e=new Error('Duplicate punch times are not allowed');e.statusCode=409;throw e;} }
   const old=(await client.query(`SELECT ${WALL_COLUMNS} FROM time_entries WHERE employee_id=$1 AND deleted_at IS NULL AND clock_in::date=$2::date ORDER BY recurring_resolved_instant(clock_in,clock_in_instant),id FOR UPDATE`,[employeeId,workDate])).rows;
+  assertSameDayEntries(old,workDate);
   if(old.length){const pending=await client.query(`SELECT id FROM time_change_requests WHERE employee_id=$1 AND status='pending' AND time_entry_id=ANY($2::int[]) LIMIT 1`,[employeeId,old.map(r=>Number(r.id))]);if(pending.rows.length){const e=new Error('Resolve pending punch corrections on this date before editing the day');e.statusCode=409;throw e;}}
   for(const row of old){await client.query(`INSERT INTO time_entry_audit(time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,new_clock_in,new_clock_out,reason) VALUES($1,$2,$3,$4,NULL,NULL,$5)`,[row.id,actorEmployeeId,row.clock_in,row.clock_out,reason]);await client.query(`UPDATE time_entries SET deleted_at=NOW(),deleted_by_employee_id=$2,deletion_reason=$3 WHERE id=$1 AND deleted_at IS NULL`,[row.id,actorEmployeeId,reason]);}
   const created=[];for(let i=0;i<events.length;i+=2){const pair=eventPair(events,i),ci=pair.clock_in,co=pair.clock_out;const row=(await client.query(`INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status,clock_in_instant,clock_out_instant) VALUES($1,$2,$3,$4,CASE WHEN $3::timestamp IS NULL THEN 'open' ELSE 'closed' END,$5,$6) RETURNING *`,[employeeId,ci,co,reason,pair.clock_in_instant,pair.clock_out_instant])).rows[0];created.push(row);await client.query(`INSERT INTO time_entry_audit(time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,new_clock_in,new_clock_out,reason) VALUES($1,$2,NULL,NULL,$3,$4,$5)`,[row.id,actorEmployeeId,row.clock_in,row.clock_out,reason]);}

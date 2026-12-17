@@ -8,6 +8,7 @@ const { summarizeTimecard } = require('../lib/timecard-summary');
 const { fetchWeeklyCapHistory } = require('../lib/weekly-cap-history');
 const { fetchWeeklyExtraHours } = require('../lib/weekly-cap-extra-hours');
 const { insertPunchIntoSequence, replaceDayPunchSequence } = require('../lib/punch-sequence');
+const { parsePunchEvent, resolveCorrection, WALL_COLUMNS, findPunchOverlap } = require('../lib/punch-timestamps');
 const { createApproveSinglePunchHandler } = require('../lib/approve-single-punch');
 const { userHasPermission } = require('../lib/permissions');
 const {
@@ -458,13 +459,6 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       if (!reason) return res.status(400).json({ error: 'Reason is required' });
       if (reason.length > 1000) return res.status(400).json({ error: 'Reason must be 1000 characters or less' });
 
-      const parsedRequestedPunch = requestedPunch ? validDate(requestedPunch) : null;
-      const parsedRequestedIn = requestedClockIn ? validDate(requestedClockIn) : null;
-      const parsedRequestedOut = requestedClockOut ? validDate(requestedClockOut) : null;
-      if (requestedPunch && !parsedRequestedPunch) return res.status(400).json({ error: 'Requested punch is invalid' });
-      if (requestedClockIn && !parsedRequestedIn) return res.status(400).json({ error: 'Requested clock in is invalid' });
-      if (requestedClockOut && !parsedRequestedOut) return res.status(400).json({ error: 'Requested clock out is invalid' });
-
       let client,committed=false;
       try {
         client=await pool.connect();
@@ -473,8 +467,9 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         // Add Punch requests are stored as one independent punch event.
         // Approval inserts that timestamp into the day's chronological event
         // stream and rebuilds the in/out pairing.
-        if (parsedRequestedPunch) {
-          const approvalResult = await approvalForTimestamp(client, req.user.id, requestedPunch);
+        if (requestedPunch) {
+          const punch = parsePunchEvent(requestedPunch);
+          const approvalResult = await approvalForTimestamp(client, req.user.id, punch.timestamp);
           const approval = approvalResult.rows[0] || null;
           if (approval?.employee_signed_at && approval.status !== 'returned_to_employee') {
             return res.status(409).json({
@@ -487,9 +482,9 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
                FROM time_entries
               WHERE employee_id=$1
                 AND deleted_at IS NULL
-                AND (clock_in=$2::timestamp OR clock_out=$2::timestamp)
+                AND (recurring_resolved_instant(clock_in,clock_in_instant)=$2::timestamptz OR recurring_resolved_instant(clock_out,clock_out_instant)=$2::timestamptz)
               LIMIT 1`,
-            [req.user.id, requestedPunch],
+            [req.user.id, punch.instant],
           );
           if (actualDuplicate.rows.length) return res.status(409).json({ error: 'That punch already exists' });
 
@@ -499,19 +494,19 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
               WHERE employee_id=$1
                 AND time_entry_id IS NULL
                 AND status='pending'
-                AND requested_clock_in=$2::timestamp
+                AND recurring_resolved_instant(requested_clock_in,requested_clock_in_instant)=$2::timestamptz
                 AND requested_clock_out IS NULL
               LIMIT 1`,
-            [req.user.id, requestedPunch],
+            [req.user.id, punch.instant],
           );
           if (pendingDuplicate.rows.length) return res.status(409).json({ error: 'That punch request is already pending' });
 
           const inserted = await client.query(
             `INSERT INTO time_change_requests(
-               employee_id,time_entry_id,requested_clock_in,requested_clock_out,employee_reason,status
-             ) VALUES($1,NULL,$2,NULL,$3,'pending')
+               employee_id,time_entry_id,requested_clock_in,requested_clock_out,employee_reason,status,requested_clock_in_instant
+             ) VALUES($1,NULL,$2,NULL,$3,'pending',$4)
              RETURNING id`,
-            [req.user.id, requestedPunch, reason],
+            [req.user.id, punch.timestamp, reason, punch.instant],
           );
           await client.query('COMMIT');committed=true;
           await audit(req.user.id, 'request_single_punch', 'time_change_request', inserted.rows[0].id, {
@@ -526,7 +521,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         let entry = null;
         if (hasEntryId) {
           const entryResult = await client.query(
-            `SELECT * FROM time_entries WHERE id=$1 AND deleted_at IS NULL`,
+            `SELECT ${WALL_COLUMNS} FROM time_entries WHERE id=$1 AND deleted_at IS NULL`,
             [entryId],
           );
           if (!entryResult.rows.length) return res.status(404).json({ error: 'Time entry not found' });
@@ -536,14 +531,10 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
           return res.status(400).json({ error: 'Clock in and clock out are both required for the older missing-workday form' });
         }
 
-        const effectiveClockIn = parsedRequestedIn || validDate(entry?.clock_in);
-        const effectiveClockOut = parsedRequestedOut || (entry?.clock_out ? validDate(entry.clock_out) : null);
-        if (!effectiveClockIn) return res.status(400).json({ error: 'Clock in is invalid' });
-        if (effectiveClockOut && effectiveClockOut <= effectiveClockIn) {
-          return res.status(400).json({ error: 'Clock out must be after clock in. Check AM/PM and the date.' });
-        }
-
-        const approvalResult = await approvalForTimestamp(client, req.user.id, effectiveClockIn);
+        const pair = resolveCorrection({entry,clockIn:requestedClockIn,clockOut:requestedClockOut,requireOut:!entry});
+        const requestedInWall=requestedClockIn?pair.clock_in:null, requestedOutWall=requestedClockOut?pair.clock_out:null;
+        const requestedInInstant=requestedClockIn?pair.clock_in_instant:null, requestedOutInstant=requestedClockOut?pair.clock_out_instant:null;
+        const approvalResult = await approvalForTimestamp(client, req.user.id, pair.clock_in);
         const approval = approvalResult.rows[0] || null;
         if (approval?.employee_signed_at && approval.status !== 'returned_to_employee') {
           return res.status(409).json({
@@ -557,19 +548,19 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
             WHERE employee_id=$1
               AND status='pending'
               AND time_entry_id IS NOT DISTINCT FROM $2::int
-              AND requested_clock_in IS NOT DISTINCT FROM $3::timestamp
-              AND requested_clock_out IS NOT DISTINCT FROM $4::timestamp
+              AND recurring_resolved_instant(requested_clock_in,requested_clock_in_instant) IS NOT DISTINCT FROM $3::timestamptz
+              AND recurring_resolved_instant(requested_clock_out,requested_clock_out_instant) IS NOT DISTINCT FROM $4::timestamptz
             LIMIT 1`,
-          [req.user.id, entryId, requestedClockIn, requestedClockOut],
+          [req.user.id, entryId, requestedInInstant, requestedOutInstant],
         );
         if (duplicate.rows.length) return res.status(409).json({ error: 'That punch request is already pending' });
 
         const inserted = await client.query(
             `INSERT INTO time_change_requests(
-               employee_id,time_entry_id,requested_clock_in,requested_clock_out,employee_reason,status
-             ) VALUES($1,$2,$3,$4,$5,'pending')
+               employee_id,time_entry_id,requested_clock_in,requested_clock_out,employee_reason,status,requested_clock_in_instant,requested_clock_out_instant
+             ) VALUES($1,$2,$3,$4,$5,'pending',$6,$7)
              RETURNING id`,
-            [req.user.id, entryId, requestedClockIn, requestedClockOut, reason],
+            [req.user.id, entryId, requestedInWall, requestedOutWall, reason, requestedInInstant, requestedOutInstant],
           );
 
           if (entry && entry.clock_out == null && requestedClockOut) {
@@ -577,7 +568,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
               `UPDATE time_entries
                   SET pending_clock_out=$1::timestamp
                 WHERE id=$2 AND employee_id=$3 AND deleted_at IS NULL AND clock_out IS NULL`,
-              [requestedClockOut, entry.id, req.user.id],
+              [requestedOutWall, entry.id, req.user.id],
             );
           }
           if (entry && entry.clock_in == null && requestedClockIn) {
@@ -585,7 +576,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
               `UPDATE time_entries
                   SET pending_clock_in=$1::timestamp
                 WHERE id=$2 AND employee_id=$3 AND deleted_at IS NULL AND clock_in IS NULL`,
-              [requestedClockIn, entry.id, req.user.id],
+              [requestedInWall, entry.id, req.user.id],
             );
           }
           await client.query('COMMIT');committed=true;
@@ -599,6 +590,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
           request_id: inserted.rows[0].id,
         });
       } catch (err) {
+        if (err.statusCode) return res.status(err.statusCode).json({error:err.message});
         if (err.code === '23514') {
           return res.status(400).json({ error: 'Clock out must be after clock in. Check AM/PM and the date.' });
         }
@@ -726,8 +718,6 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       if (reason.length > 500) return res.status(400).json({ error: 'Reason must be 500 characters or less' });
       if (!(await canDirectEditEmployee(pool, req.user, employeeId))) return res.status(403).json({ error: 'Access denied' });
 
-      const primaryTimestamp = punchAt || legacyClockIn;
-      if (!validDate(primaryTimestamp)) return res.status(400).json({ error: 'Valid punch date and time are required' });
 
       const client = await pool.connect();
       try {
@@ -735,6 +725,9 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         await lockEmployeeMutation(client,employeeId);
         if(lockedActor)req.user=await lockedActor(client,req.user);
         if(!await canDirectEditEmployee(client,req.user,employeeId))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
+        const punch=punchAt?parsePunchEvent(punchAt):null;
+        const pair=punch?null:resolveCorrection({clockIn:legacyClockIn,clockOut:legacyClockOut});
+        const primaryTimestamp=punch?.timestamp||pair.clock_in;
         const payrollOverride=hasPayrollOverride(req.user);
         const approvalResult = await approvalForTimestamp(client, employeeId, primaryTimestamp, true);
         const approval = approvalResult.rows[0] || null;
@@ -754,41 +747,21 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
           db:client,
           user:req.user,
           employeeId,
-          timestamps:[punchAt,legacyClockIn,legacyClockOut],
+          timestamps:[primaryTimestamp,pair?.clock_out],
           canAccessEmployee,
         });
 
         if (!punchAt) {
-          const parsedIn = validDate(legacyClockIn);
-          const parsedOut = legacyClockOut ? validDate(legacyClockOut) : null;
-          if (!parsedIn || (legacyClockOut && !parsedOut)) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({ error: 'Valid clock in/out values are required' });
-          }
-          if (parsedOut && parsedOut <= parsedIn) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({ error: 'Clock out must be after clock in' });
-          }
-          const overlapResult = await client.query(
-            `SELECT id
-               FROM time_entries
-              WHERE employee_id=$1
-                AND deleted_at IS NULL
-                AND clock_in < COALESCE($3::timestamp, $2::timestamp::date + INTERVAL '1 day')
-                AND COALESCE(clock_out, clock_in::date + INTERVAL '1 day') > $2::timestamp
-              LIMIT 1
-              FOR UPDATE`,
-            [employeeId, legacyClockIn, legacyClockOut],
-          );
+          const overlapResult = await findPunchOverlap(client,employeeId,null,pair);
           if (overlapResult.rows.length) {
             await client.query('ROLLBACK');
             return res.status(409).json({ error: 'This entry would overlap another time entry for the employee.' });
           }
           const result = await client.query(
-            `INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status)
-             VALUES($1,$2,$3,$4,CASE WHEN $3::timestamp IS NULL THEN 'open' ELSE 'closed' END)
+            `INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status,clock_in_instant,clock_out_instant)
+             VALUES($1,$2,$3,$4,CASE WHEN $3::timestamp IS NULL THEN 'open' ELSE 'closed' END,$5,$6)
              RETURNING *`,
-            [employeeId, legacyClockIn, legacyClockOut, reason],
+            [employeeId, pair.clock_in, pair.clock_out, reason,pair.clock_in_instant,pair.clock_out_instant],
           );
           const invalidated=await invalidateApprovals(client,affectedApprovals);
           await client.query('COMMIT');
@@ -803,7 +776,8 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         const placed = await insertPunchIntoSequence({
           client,
           employeeId,
-          punchAt,
+          punchAt:punch.timestamp,
+          punchInstant:punch.instant,
           actorEmployeeId: req.user.id,
           reason,
         });

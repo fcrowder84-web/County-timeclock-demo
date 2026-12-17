@@ -3,6 +3,7 @@
 const express = require('express');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const {visibleRecurringConflictDays,assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
+const { resolveCorrection, WALL_COLUMNS, REQUEST_COLUMNS, findPunchOverlap } = require('../lib/punch-timestamps');
 const { canEditPunch } = require('../lib/punch-edit-authority');
 const { summarizeTimecard } = require('../lib/timecard-summary');
 const { fetchWeeklyCapHistory } = require('../lib/weekly-cap-history');
@@ -293,7 +294,7 @@ function createSupervisorRouter({
         await lockEmployeeMutation(client,target.rows[0].employee_id);
         if(!await canAccessEmployee(req.user,target.rows[0].employee_id,['approve_punch_correction'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
         const requestResult = await client.query(
-          `SELECT * FROM time_change_requests WHERE id=$1 FOR UPDATE`,
+          `SELECT ${REQUEST_COLUMNS} FROM time_change_requests WHERE id=$1 FOR UPDATE`,
           [requestId],
         );
         const request = requestResult.rows[0] || null;
@@ -309,7 +310,7 @@ function createSupervisorRouter({
         let existing = null;
         if (request.time_entry_id != null) {
           const existingResult = await client.query(
-            `SELECT *
+            `SELECT ${WALL_COLUMNS}
                FROM time_entries
               WHERE id=$1
                 AND employee_id=$2
@@ -324,39 +325,27 @@ function createSupervisorRouter({
           }
         }
 
-        const newClockIn = request.requested_clock_in ?? existing?.clock_in ?? null;
-        const newClockOut = request.requested_clock_out ?? existing?.clock_out ?? null;
-        if (!newClockIn) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({ error: 'Clock in is required' });
-        }
-        if (!existing && !newClockOut) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({ error: 'Clock out is required for a missing workday request' });
-        }
-
-        const parsedIn = parseTimestamp(newClockIn, 'clock in');
-        if (newClockOut != null) {
-          const parsedOut = parseTimestamp(newClockOut, 'clock out');
-          if (parsedOut <= parsedIn) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({ error: 'Clock out must be after clock in' });
-          }
-        }
-
+        const pair=resolveCorrection({entry:existing,
+          clockIn:request.requested_clock_in_wall||request.requested_clock_in,
+          clockOut:request.requested_clock_out_wall||request.requested_clock_out,
+          verifiedIn:request.requested_clock_in_instant,verifiedOut:request.requested_clock_out_instant,
+          requireOut:!existing});
+        const newClockIn=pair.clock_in,newClockOut=pair.clock_out;
         const affectedApprovals=await requireReopenForFinalized({
           db:client,
           user:req.user,
           employeeId:request.employee_id,
           timestamps:[
-            existing?.clock_in,
-            existing?.clock_out,
+            existing?.clock_in_wall||existing?.clock_in,
+            existing?.clock_out_wall||existing?.clock_out,
             newClockIn,
             newClockOut,
           ],
           canAccessEmployee,
         });
 
+        const overlap=await findPunchOverlap(client,request.employee_id,existing?.id||null,pair);
+        if(overlap.rows.length)throw Object.assign(new Error('The requested time overlaps another time entry.'),{statusCode:409});
         let updatedEntry;
         if (existing) {
           await client.query(
@@ -379,43 +368,26 @@ function createSupervisorRouter({
             `UPDATE time_entries
                 SET clock_in=$1,
                     clock_out=$2,
+                    clock_in_instant=$4,clock_out_instant=$5,
                     pending_clock_in=NULL,
                     pending_clock_out=NULL,
                     status=CASE WHEN $2::timestamp IS NULL THEN 'open' ELSE 'closed' END
               WHERE id=$3
                 AND deleted_at IS NULL
               RETURNING *`,
-            [newClockIn, newClockOut, existing.id],
+            [newClockIn, newClockOut, existing.id,pair.clock_in_instant,pair.clock_out_instant],
           );
           if (!updatedEntry.rows.length) throw new Error('Time entry changed while request was being approved');
         } else {
-          const overlap = await client.query(
-            `SELECT id
-               FROM time_entries
-              WHERE employee_id=$1
-                AND deleted_at IS NULL
-                AND clock_in < $3::timestamp
-                AND COALESCE(clock_out,clock_in::date + INTERVAL '1 day') > $2::timestamp
-              LIMIT 1
-              FOR UPDATE`,
-            [request.employee_id, newClockIn, newClockOut],
-          );
-          if (overlap.rows.length) {
-            await client.query('ROLLBACK');
-            return res.status(409).json({
-              error: 'The requested missing time overlaps an existing punch. Edit the existing punch instead.',
-            });
-          }
-
           updatedEntry = await client.query(
-            `INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status)
-             VALUES($1,$2,$3,$4,'closed')
+            `INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status,clock_in_instant,clock_out_instant)
+             VALUES($1,$2,$3,$4,'closed',$5,$6)
              RETURNING *`,
             [
               request.employee_id,
               newClockIn,
               newClockOut,
-              `Created from approved missing time request #${request.id}`,
+              `Created from approved missing time request #${request.id}`,pair.clock_in_instant,pair.clock_out_instant,
             ],
           );
 
@@ -935,22 +907,16 @@ function createSupervisorRouter({
         if (!reason) return res.status(400).json({ error: 'Reason is required' });
         if (reason.length > 500) return res.status(400).json({ error: 'Reason must be 500 characters or less' });
 
-        const newClockIn = req.body?.new_clock_in;
-        const parsedIn = parseTimestamp(newClockIn, 'clock in');
-        const finalClockOut = req.body?.new_clock_out && String(req.body.new_clock_out).trim() !== ''
+        const rawClockIn = req.body?.new_clock_in;
+        const rawClockOut = req.body?.new_clock_out && String(req.body.new_clock_out).trim() !== ''
           ? req.body.new_clock_out
           : null;
-        if (finalClockOut != null) {
-          const parsedOut = parseTimestamp(finalClockOut, 'clock out');
-          if (parsedOut <= parsedIn) return res.status(400).json({ error: 'Clock out must be after clock in' });
-        }
-
         client = await pool.connect();
         await client.query('BEGIN');
         await lockEmployeeForRecord(client,'time_entries',timeEntryId);
         if(lockedActor)req.user=await lockedActor(client,req.user);
         const existingResult = await client.query(
-          `SELECT *, to_char(clock_in::date, 'YYYY-MM-DD') AS source_date_iso
+          `SELECT ${WALL_COLUMNS}, to_char(clock_in::date, 'YYYY-MM-DD') AS source_date_iso
              FROM time_entries WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`,
           [timeEntryId],
         );
@@ -965,18 +931,9 @@ function createSupervisorRouter({
           return res.status(403).json({ error: 'Access denied' });
         }
 
-        const overlapResult = await client.query(
-          `SELECT id
-             FROM time_entries
-            WHERE employee_id=$1
-              AND id<>$2
-              AND deleted_at IS NULL
-              AND clock_in < COALESCE($4::timestamp, $3::timestamp::date + INTERVAL '1 day')
-              AND COALESCE(clock_out, clock_in::date + INTERVAL '1 day') > $3::timestamp
-            LIMIT 1
-            FOR UPDATE`,
-          [existing.employee_id, timeEntryId, newClockIn, finalClockOut],
-        );
+        const pair=resolveCorrection({entry:existing,clockIn:rawClockIn,clockOut:rawClockOut,retainMissing:false});
+        const newClockIn=pair.clock_in,finalClockOut=pair.clock_out;
+        const overlapResult=await findPunchOverlap(client,existing.employee_id,timeEntryId,pair);
         if (overlapResult.rows.length) {
           await client.query('ROLLBACK');
           return res.status(409).json({ error: 'This edit would overlap another time entry for the employee.' });
@@ -997,7 +954,7 @@ function createSupervisorRouter({
               ($2::timestamp >= pay_period_start AND $2::timestamp < (pay_period_end + INTERVAL '1 day'))
               OR ($3::timestamp >= pay_period_start AND $3::timestamp < (pay_period_end + INTERVAL '1 day')))
             ORDER BY id FOR UPDATE`,
-          [existing.employee_id, existing.clock_in, newClockIn],
+          [existing.employee_id, existing.clock_in_wall||existing.clock_in, newClockIn],
         );
         const cards = approvalResult.rows;
         const approval = cards.find(card => card.source_period) || null;
@@ -1059,10 +1016,11 @@ function createSupervisorRouter({
           `UPDATE time_entries
               SET clock_in=$1,
                   clock_out=$2,
+                  clock_in_instant=$4,clock_out_instant=$5,
                   status=CASE WHEN $2::timestamp IS NULL THEN 'open' ELSE 'closed' END
             WHERE id=$3 AND deleted_at IS NULL
             RETURNING *`,
-          [newClockIn, finalClockOut, timeEntryId],
+          [newClockIn, finalClockOut, timeEntryId,pair.clock_in_instant,pair.clock_out_instant],
         );
         if (!result.rows.length) throw new Error('Time entry changed while it was being edited');
 
@@ -1081,7 +1039,7 @@ function createSupervisorRouter({
                 ($3::timestamp >= pay_period_start AND $3::timestamp < (pay_period_end + INTERVAL '1 day'))
               )
             RETURNING id`,
-          [existing.employee_id, existing.clock_in, newClockIn],
+          [existing.employee_id, existing.clock_in_wall||existing.clock_in, newClockIn],
         );
         await client.query('COMMIT');
 

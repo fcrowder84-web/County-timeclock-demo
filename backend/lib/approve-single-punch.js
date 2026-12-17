@@ -1,14 +1,15 @@
 'use strict';
 
 const {lockEmployeeMutation}=require('./employee-mutation-lock');
-const { insertPunchIntoSequence, parsePunchEvent } = require('./punch-sequence');
+const { insertPunchIntoSequence } = require('./punch-sequence');
+const {requestedEvent,REQUEST_COLUMNS}=require('./punch-timestamps');
 const {
   requireReopenForFinalized,
   invalidateApprovals,
 } = require('./payroll-approval-lock');
 
-function punchTimestamp(request) {
-  return request.punch_wall || request.requested_clock_in || request.requested_clock_out || null;
+function punchEvent(request) {
+  return requestedEvent(request,request.requested_clock_in?'clock_in':'clock_out');
 }
 
 function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
@@ -37,7 +38,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
       await client.query('BEGIN');
       await lockEmployeeMutation(client,target.employee_id);
         if(!await canAccessEmployee(req.user,target.employee_id,['approve_punch_correction'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
-      const lockedResult = await client.query(`SELECT *,COALESCE(requested_clock_in,requested_clock_out)::text AS punch_wall FROM time_change_requests WHERE id=$1 FOR UPDATE`, [requestId]);
+      const lockedResult = await client.query(`SELECT ${REQUEST_COLUMNS} FROM time_change_requests WHERE id=$1 FOR UPDATE`, [requestId]);
       const request = lockedResult.rows[0] || null;
       if (!request) {
         await client.query('ROLLBACK');
@@ -52,7 +53,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
         return res.status(409).json({ error: 'This is not a single-punch request', code: 'NOT_SINGLE_PUNCH' });
       }
 
-      const punchAt = parsePunchEvent(punchTimestamp(request)).timestamp;
+      const punch=punchEvent(request),punchAt=punch.timestamp;
       const existingDay = await client.query(
         `SELECT id FROM time_entries
           WHERE employee_id=$1 AND deleted_at IS NULL
@@ -63,7 +64,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
 
       if (!existingDay.rows.length) {
         const companionResult = await client.query(
-          `SELECT *,COALESCE(requested_clock_in,requested_clock_out)::text AS punch_wall
+          `SELECT ${REQUEST_COLUMNS}
              FROM time_change_requests
             WHERE employee_id=$1
               AND id<>$2
@@ -78,7 +79,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
         );
         const companion = companionResult.rows[0] || null;
         if (companion) {
-          const pair = [parsePunchEvent(punchAt),parsePunchEvent(punchTimestamp(companion))].sort((a,b)=>a.instant-b.instant);
+          const pair = [punch,punchEvent(companion)].sort((a,b)=>a.instant-b.instant);
           const firstAt=pair[0].timestamp,secondAt=pair[1].timestamp;
           if (+pair[1].instant <= +pair[0].instant) {
             await client.query('ROLLBACK');
@@ -145,6 +146,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
         client,
         employeeId: request.employee_id,
         punchAt,
+        punchInstant:punch.instant,
         actorEmployeeId: req.user.id,
         reason: request.employee_reason,
         ignoreRequestId: requestId,

@@ -2,6 +2,7 @@
 process.env.TZ='UTC';
 
 const assert = require('assert');
+const { resolveCorrection,parsePunchEvent,requestedEvent }=require('../lib/punch-timestamps');
 const { insertPunchIntoSequence, removePunchFromSequence, replaceDayPunchSequence } = require('../lib/punch-sequence');
 
 function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
@@ -157,6 +158,22 @@ function makeClient(initialEntries = []) {
   await removePunchFromSequence({client,employeeId:7,timeEntryId:client.entries[1].id,punchKind:'in',actorEmployeeId:22,reason:'remove extra'});
   assert.equal(iso(client.entries[0].clock_in_instant),'2026-11-01T05:30:00.000Z');
   assert.equal(iso(client.entries[0].clock_out_instant),'2026-11-01T06:30:00.000Z');
+  // All correction paths share the same parser, including legacy wall-only
+  // requests and explicit instants returned by mobile clients.
+  const original={clock_in:'2026-11-01 01:45:00',clock_out:'2026-11-01 02:15:00',
+    clock_in_instant:'2026-11-01T05:45:00Z',clock_out_instant:'2026-11-01T07:15:00Z'};
+  const pair=resolveCorrection({entry:original,clockIn:'2026-11-01 01:45',clockOut:'2026-11-01 01:15-05:00'});
+  assert.equal(iso(pair.clock_in_instant),'2026-11-01T05:45:00.000Z');
+  assert.equal(iso(pair.clock_out_instant),'2026-11-01T06:15:00.000Z');
+  assert.equal((pair.clock_out_instant-pair.clock_in_instant)/3600000,0.5);
+  assert.throws(()=>resolveCorrection({entry:original,clockOut:'2026-11-01 01:15'}),/Ambiguous/);
+  assert.throws(()=>parsePunchEvent('2026-03-08 02:15'),/Nonexistent/);
+  assert.equal(parsePunchEvent('2026-08-12T19:45:00Z').timestamp,'2026-08-12 15:45:00.000');
+  assert.equal(iso(requestedEvent({requested_clock_in_wall:pair.clock_out,requested_clock_in_instant:pair.clock_out_instant},'clock_in').instant),'2026-11-01T06:15:00.000Z');
+  client=makeClient([{id:77,employee_id:7,clock_in:'2026-09-20 23:00:00',clock_out:'2026-09-21 01:00:00',status:'closed'}]);
+  await assert.rejects(replaceDayPunchSequence({client,employeeId:7,workDate:'2026-09-20',punches:['2026-09-20 01:00','2026-09-20 23:00'],actorEmployeeId:22,reason:'Unsafe day editor'}),/overnight/);
+  assert.equal(client.audits.length,0);
+  assert.equal(client.entries[0].clock_out,'2026-09-21 01:00:00');
   console.log('punch sequence tests: PASS');
 })().catch((err) => {
   console.error(err.stack || err.message);

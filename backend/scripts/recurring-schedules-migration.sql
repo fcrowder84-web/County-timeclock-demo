@@ -128,6 +128,11 @@ GRANT USAGE, SELECT ON SEQUENCE recurring_coverage_acknowledgments_id_seq TO tim
 -- at repeated or nonexistent civil times.
 ALTER TABLE time_entries ADD COLUMN clock_in_instant timestamptz,
   ADD COLUMN clock_out_instant timestamptz;
+ALTER TABLE time_change_requests ADD COLUMN requested_clock_in_instant timestamptz,
+  ADD COLUMN requested_clock_out_instant timestamptz,
+  ADD CONSTRAINT recurring_request_instants_match_wall CHECK (
+    (requested_clock_in_instant IS NULL OR (requested_clock_in IS NOT NULL AND requested_clock_in_instant AT TIME ZONE 'America/New_York'=requested_clock_in))
+    AND (requested_clock_out_instant IS NULL OR (requested_clock_out IS NOT NULL AND requested_clock_out_instant AT TIME ZONE 'America/New_York'=requested_clock_out)));
 CREATE FUNCTION recurring_resolved_instant(wall timestamp,verified timestamptz)
 RETURNS timestamptz LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $instant$
   SELECT CASE WHEN wall IS NULL THEN NULL
@@ -137,6 +142,38 @@ RETURNS timestamptz LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $instan
       OR (((wall AT TIME ZONE 'America/New_York')+interval '1 hour') AT TIME ZONE 'America/New_York')=wall
       THEN NULL ELSE wall AT TIME ZONE 'America/New_York' END
 $instant$;
+-- Validate correction requests using the same absolute ordering as time entries.
+-- A single independent punch may have either endpoint absent.
+CREATE FUNCTION recurring_validate_request_order() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $request$
+DECLARE
+  original public.time_entries%ROWTYPE;
+  in_wall timestamp;
+  out_wall timestamp;
+  in_actual timestamptz;
+  out_actual timestamptz;
+BEGIN
+  IF NEW.time_entry_id IS NOT NULL THEN
+    SELECT * INTO original FROM public.time_entries WHERE id=NEW.time_entry_id
+      AND employee_id=NEW.employee_id AND deleted_at IS NULL;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Original time entry not found or has been deleted' USING ERRCODE='23514'; END IF;
+  END IF;
+  in_wall:=COALESCE(NEW.requested_clock_in,original.clock_in);
+  out_wall:=COALESCE(NEW.requested_clock_out,original.clock_out);
+  in_actual:=public.recurring_resolved_instant(in_wall,COALESCE(NEW.requested_clock_in_instant,
+    CASE WHEN in_wall=original.clock_in THEN original.clock_in_instant END));
+  out_actual:=public.recurring_resolved_instant(out_wall,COALESCE(NEW.requested_clock_out_instant,
+    CASE WHEN out_wall=original.clock_out THEN original.clock_out_instant END));
+  IF (in_wall IS NOT NULL AND in_actual IS NULL) OR (out_wall IS NOT NULL AND out_actual IS NULL) THEN
+    RAISE EXCEPTION 'Correction requires verified Eastern punch times' USING ERRCODE='23514';
+  END IF;
+  IF in_actual IS NOT NULL AND out_actual IS NOT NULL AND out_actual<=in_actual THEN
+    RAISE EXCEPTION 'Clock out must be after clock in' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END $request$;
+DROP TRIGGER IF EXISTS trg_validate_time_change_request_order ON time_change_requests;
+CREATE TRIGGER recurring_validate_request_order BEFORE INSERT OR UPDATE OF requested_clock_in,requested_clock_out,requested_clock_in_instant,requested_clock_out_instant,time_entry_id ON time_change_requests
+  FOR EACH ROW EXECUTE FUNCTION recurring_validate_request_order();
 CREATE FUNCTION recurring_clear_stale_punch_instants() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $clear$
 BEGIN
   IF NEW.clock_in IS DISTINCT FROM OLD.clock_in AND NEW.clock_in_instant IS NOT DISTINCT FROM OLD.clock_in_instant THEN NEW.clock_in_instant=NULL; END IF;
@@ -216,15 +253,15 @@ CREATE FUNCTION recurring_schema_signature() RETURNS text LANGUAGE sql STABLE SE
 SELECT md5(jsonb_build_object(
     'relations',(SELECT jsonb_agg(jsonb_build_array(c.relname,c.relkind,c.relacl::text) ORDER BY c.relname)
       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname='time_entries')),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests'))),
     'columns',(SELECT jsonb_agg(jsonb_build_array(c.relname,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,
       pg_get_expr(d.adbin,d.adrelid)) ORDER BY c.relname,a.attnum)
       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
       LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
-      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname='time_entries') AND a.attnum>0 AND NOT a.attisdropped),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests')) AND a.attnum>0 AND NOT a.attisdropped),
     'constraints',(SELECT jsonb_agg(jsonb_build_array(c.relname,k.conname,pg_get_constraintdef(k.oid)) ORDER BY c.relname,k.conname)
       FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname='time_entries')),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests'))),
     'indexes',(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes WHERE schemaname='public' AND tablename LIKE 'recurring_%'),
     'triggers',(SELECT jsonb_agg(jsonb_build_array(tgname,pg_get_triggerdef(oid),tgenabled) ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'recurring_%'),
     'functions',(SELECT jsonb_agg(jsonb_build_array(proname,pg_get_functiondef(p.oid),proacl::text) ORDER BY proname) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND proname LIKE 'recurring_%')
