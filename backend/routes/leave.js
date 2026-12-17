@@ -309,13 +309,15 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         const totals = await client.query(
           `SELECT
              COALESCE(
-               FLOOR(SUM(EXTRACT(EPOCH FROM (COALESCE(clock_out,CASE WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - clock_in)) / 900))
+               FLOOR(SUM(EXTRACT(EPOCH FROM (COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),CASE WHEN clock_out IS NULL AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - recurring_resolved_instant(clock_in,clock_in_instant))) / 900))
                + CASE
-                   WHEN MOD(ROUND(SUM(EXTRACT(EPOCH FROM (COALESCE(clock_out,CASE WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - clock_in)) / 60))::int, 15) > 5
+                   WHEN MOD(ROUND(SUM(EXTRACT(EPOCH FROM (COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),CASE WHEN clock_out IS NULL AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - recurring_resolved_instant(clock_in,clock_in_instant))) / 60))::int, 15) > 5
                    THEN 1 ELSE 0
                  END,
                0
              )::int AS worked_quarters,
+             COALESCE(BOOL_OR(recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
+               (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL)),false) AS dst_unresolved,
              COALESCE((
                SELECT SUM(quarter_hours)
                  FROM leave_entries
@@ -331,6 +333,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
           [employeeId, date],
         );
 
+        if(totals.rows[0]?.dst_unresolved)throw Object.assign(new Error('Verify ambiguous punch timestamps before adding paid leave'),{statusCode:409});
         const check = assessDailyPaidHours({
           workedQuarterHours: Number(totals.rows[0].worked_quarters || 0),
           existingLeaveQuarterHours: Number(totals.rows[0].leave_quarters || 0),
@@ -512,13 +515,15 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       const totals=await client.query(
         `SELECT
            COALESCE(
-             FLOOR(SUM(EXTRACT(EPOCH FROM (COALESCE(clock_out,CASE WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - clock_in)) / 900))
+             FLOOR(SUM(EXTRACT(EPOCH FROM (COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),CASE WHEN clock_out IS NULL AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - recurring_resolved_instant(clock_in,clock_in_instant))) / 900))
              + CASE
-                 WHEN MOD(ROUND(SUM(EXTRACT(EPOCH FROM (COALESCE(clock_out,CASE WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - clock_in)) / 60))::int,15)>5
+                 WHEN MOD(ROUND(SUM(EXTRACT(EPOCH FROM (COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),CASE WHEN clock_out IS NULL AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - recurring_resolved_instant(clock_in,clock_in_instant))) / 60))::int,15)>5
                  THEN 1 ELSE 0
                END,
              0
            )::int AS worked_quarters,
+             COALESCE(BOOL_OR(recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
+               (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL)),false) AS dst_unresolved,
            COALESCE((
              SELECT SUM(quarter_hours)
                FROM leave_entries
@@ -535,6 +540,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         [entry.employee_id,date,entry.id],
       );
 
+      if(totals.rows[0]?.dst_unresolved)throw Object.assign(new Error('Verify ambiguous punch timestamps before changing paid leave'),{statusCode:409});
       const check=assessDailyPaidHours({
         workedQuarterHours:Number(totals.rows[0]?.worked_quarters||0),
         existingLeaveQuarterHours:Number(totals.rows[0]?.leave_quarters||0),

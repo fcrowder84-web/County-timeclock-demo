@@ -107,7 +107,6 @@ async function refreshPortalAuthorization(user) {
 
   const synced = await syncPortalUser({
     sub: current.portal_user_id,
-    observedAt,
     employee_number: current.employee_number,
     email: current.email,
     first_name: current.first_name,
@@ -123,7 +122,7 @@ async function refreshPortalAuthorization(user) {
     ...(Object.prototype.hasOwnProperty.call(current,'weekly_hours_cap_target_period') ? {weekly_hours_cap_target_period:current.weekly_hours_cap_target_period} : {}),
     ...(Object.prototype.hasOwnProperty.call(current,'weekly_hours_cap_changed_at') ? {weekly_hours_cap_changed_at:current.weekly_hours_cap_changed_at} : {}),
     ...(Object.prototype.hasOwnProperty.call(current,'weekly_hours_cap_previous') ? {weekly_hours_cap_previous:current.weekly_hours_cap_previous} : {}),
-  });
+  },observedAt);
 
   const refreshedUser = await getUserByIdLocal(synced.user.id);
   portalAuthorizationCache.set(cacheKey, Date.now());
@@ -306,8 +305,7 @@ function assertFreshPortalObservation(row,observedAt){
   if(row?.last_portal_sync_at && new Date(row.last_portal_sync_at)>new Date(observedAt))
     throw Object.assign(new Error('Newer employee authorization exists; retry'),{statusCode:503});
 }
-async function syncPortalUser(payload){
-  const observedAt=payload.observedAt||new Date().toISOString();
+async function syncPortalUser(payload,observedAt=new Date().toISOString()){
   if(!payload.sub||!payload.first_name||!payload.last_name) throw new Error("Employee Portal token is missing required employee identity details");
   const permissions=normalizePermissions(payload.permissions||[]);
   const departmentName=payload.department_name||"Unassigned";
@@ -360,6 +358,19 @@ async function syncPortalUser(payload){
     await client.query('ROLLBACK').catch(()=>{});
     throw err;
   }finally{client.release();}
+}
+// An SSO link identifies a user, but cannot reactivate an identity based on
+// an old signed snapshot. Verify current eligibility before any active write.
+async function syncPortalLogin(payload){
+  const observedAt=new Date().toISOString();
+  const current=await fetchPortalAuthorization({directoryUrl:PORTAL_DIRECTORY_URL,apiKey:PORTAL_DIRECTORY_API_KEY,portalUserId:payload.sub});
+  if(!current.exists||current.is_active!==true||current.timeclock_access!==true||String(current.portal_user_id)!==String(payload.sub))
+    throw Object.assign(new Error('TimeClock access has been removed or not granted'),{statusCode:403});
+  return syncPortalUser({sub:current.portal_user_id,employee_number:current.employee_number,email:current.email,
+    first_name:current.first_name,last_name:current.last_name,department_id:current.portal_department_id,department_name:current.department_name,
+    permissions:current.permissions,timeclock_role:current.timeclock_role,app_admin_scope:current.app_admin_scope,
+    ...Object.fromEntries(['is_department_head','weekly_hours_cap','weekly_hours_cap_target_period','weekly_hours_cap_changed_at','weekly_hours_cap_previous']
+      .filter(key=>Object.prototype.hasOwnProperty.call(current,key)).map(key=>[key,current[key]]))},observedAt);
 }
 const PORTAL_DIRECTORY_URL=process.env.PORTAL_DIRECTORY_URL||"";const PORTAL_DIRECTORY_API_KEY=process.env.PORTAL_DIRECTORY_API_KEY||"";const PORTAL_SYNC_INTERVAL_MINUTES=Math.max(1,Number(process.env.PORTAL_SYNC_INTERVAL_MINUTES||5));let portalSyncRunning=false;let lastPortalSync=null;
 async function upsertDirectoryEmployee(client,item,observedAt){
@@ -473,7 +484,7 @@ app.post('/admin/sync-portal-directory',requireUser,requireAnyPermission('app_ad
 app.get('/admin/portal-sync-status',requireUser,requireAnyPermission('app_admin'),async(req,res)=>{const recent=await pool.query(`SELECT * FROM portal_directory_sync_log ORDER BY id DESC LIMIT 10`);res.json({configured:!!PORTAL_DIRECTORY_URL&&!!PORTAL_DIRECTORY_API_KEY,running:portalSyncRunning,last_sync:lastPortalSync,recent:recent.rows});});
 setTimeout(()=>syncPortalDirectory('startup').catch(err=>console.error('Portal directory startup sync failed:',err.message)),10000);setInterval(()=>syncPortalDirectory('scheduled').catch(err=>console.error('Portal directory scheduled sync failed:',err.message)),PORTAL_SYNC_INTERVAL_MINUTES*60*1000);
 app.get("/healthz",async(_req,res)=>{try{const ready=await pool.query("SELECT public.recurring_schema_ready() AS ready");if(ready.rows[0]?.ready!==true)return res.status(503).json({ok:false,service:"county-timeclock",error:"Payroll schema is not ready"});return res.json({ok:true,service:"county-timeclock"});}catch(err){console.error("Health check failed",err);return res.status(503).json({ok:false,service:"county-timeclock"});}});app.get("/",(req,res)=>res.send("County Timeclock API Running"));
-app.use(createAuthRouter({requireUser,sessionStore,getBearerToken,verifyPortalToken,portalIssuer:PORTAL_ISSUER,portalAudience:PORTAL_AUDIENCE,syncPortalUser,getUserById,audit}));app.use(createQuickPunchRouter({requireUser,requireAnyPermission,pool,audit}));app.use(createLeaveRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,userHasAnyPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createLunchRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee}));app.use(createSettingsRouter({requireUser,requireAnyPermission,pool,audit}));app.use(createRecurringSchedulesRouter({requireUser,requireAnyPermission,pool,canAccessEmployee}));const timecardOverridesRouter=express.Router();installTimecardOverrides(timecardOverridesRouter,{requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringReviewCheck:recurringPayrollReviewDays});app.use(timecardOverridesRouter);app.use(createSupervisorRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,userHasPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createPayrollRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringConflictCheck:recurringPayrollReviewDays}));app.use(createTeamStructureRouter({requireUser,requireAnyPermission,pool,audit,canManageTeamStructure,userPermissionSet}));
+app.use(createAuthRouter({requireUser,sessionStore,getBearerToken,verifyPortalToken,portalIssuer:PORTAL_ISSUER,portalAudience:PORTAL_AUDIENCE,syncPortalUser:syncPortalLogin,getUserById,audit}));app.use(createQuickPunchRouter({requireUser,requireAnyPermission,pool,audit}));app.use(createLeaveRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,userHasAnyPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createLunchRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee}));app.use(createSettingsRouter({requireUser,requireAnyPermission,pool,audit}));app.use(createRecurringSchedulesRouter({requireUser,requireAnyPermission,pool,canAccessEmployee}));const timecardOverridesRouter=express.Router();installTimecardOverrides(timecardOverridesRouter,{requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringReviewCheck:recurringPayrollReviewDays});app.use(timecardOverridesRouter);app.use(createSupervisorRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,userHasPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createPayrollRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringConflictCheck:recurringPayrollReviewDays}));app.use(createTeamStructureRouter({requireUser,requireAnyPermission,pool,audit,canManageTeamStructure,userPermissionSet}));
 app.get("/pay-periods",requireUser,async(req,res)=>{try{const current=await getCurrentPayPeriod();const config=await getPayPeriodConfig();const periodDays=Number(config.period_days);const periods=[];for(let offset=-52;offset<=1;offset+=1){const start=shiftDate(current.pay_period_start,offset*periodDays);periods.push({pay_period_start:start,pay_period_end:shiftDate(start,periodDays-1),is_current:offset===0,is_future:offset>0});}res.json({current,periods:periods.reverse()});}catch(err){console.error(err);res.status(err.statusCode||500).json({error:err.message||"Pay period lookup failed"});}});app.use(createEmployeeRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringReviewCheck:recurringPayrollReviewDays}));
 app.post("/employee/change-pin",requireUser,async(req,res)=>{if(req.user.auth_source==="portal")return res.status(400).json({error:"Employee Portal users manage their password in Employee Portal"});const{new_pin}=req.body;if(!new_pin||new_pin.length<4)return res.status(400).json({error:"New PIN must be at least 4 digits"});try{await pool.query(`UPDATE employees SET pin=$1,must_change_pin=false WHERE id=$2`,[new_pin,req.user.id]);res.json({message:"PIN changed successfully"});}catch(err){console.error(err);res.status(500).send("Change PIN error");}});
 app.post("/supervisor/reset-pin",requireUser,requireAnyPermission("manage_employee_timeclock_settings"),async(req,res)=>{const{employee_id}=req.body;try{const targetResult=await pool.query(`SELECT auth_source FROM employees WHERE id=$1`,[employee_id]);if(!targetResult.rows.length)return res.status(404).json({error:"Employee not found"});if(targetResult.rows[0].auth_source==="portal")return res.status(400).json({error:"Employee Portal users do not use a TimeClock PIN"});const access=await canAccessEmployee(req.user,employee_id,["manage_employee_timeclock_settings"]);if(!access)return res.status(403).json({error:"Access denied"});await pool.query(`UPDATE employees SET pin='1111',must_change_pin=true WHERE id=$1`,[employee_id]);res.json({message:"PIN reset to 1111. Employee must change PIN at next login."});}catch(err){console.error(err);res.status(500).send("Reset PIN error");}});

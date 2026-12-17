@@ -359,6 +359,32 @@ async function main(){
     assert.equal(verified.statusCode,200,JSON.stringify(verified.body));
     assert.deepEqual(await recurringPayrollReviewDays(app,13,past),[]);
     assert.equal((await loadExtraHoursSummary(app,13,past)).summary.period.total_worked_hours,2);
+    // Ordinary quick punches in both DST occurrences, using real route
+    // handlers and SQL with only the database clock pinned to synthetic time.
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES
+      (16,'Test','First DST',10),(17,'Test','Second DST',10),(18,'Test','Backward DST',10);
+      INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source)
+      SELECT id,'2026-10-19',NULL,'synthetic-test' FROM employees WHERE id IN (16,17,18) ON CONFLICT DO NOTHING;`);
+    for(const [id,start,end,hours] of [
+      [16,'2026-11-01T00:00:00-04:00','2026-11-01T01:30:00-04:00',1.5],
+      [17,'2026-11-01T00:00:00-04:00','2026-11-01T01:30:00-05:00',2.5],
+      [18,'2026-11-01T01:45:00-04:00','2026-11-01T01:15:00-05:00',0.5]
+    ]){
+      let instant=start;
+      const pin=sql=>sql.replace(/\b(?:now|statement_timestamp|clock_timestamp)\(\)/gi,()=>`('${instant}'::timestamptz)`);
+      const pinned={query:(sql,args)=>liveApp.query(pin(sql),args),connect:async()=>{
+        const c=await liveApp.connect();return {query:(sql,args)=>c.query(pin(sql),args),release:()=>c.release()};
+      }};
+      const punch=createQuickPunchRouter({pool:pinned,requireUser:noop,requireAnyPermission:()=>noop,audit:async()=>{}});
+      const req={user:{id,first_name:'Test',permissions:['clock_in_out']},body:{location_status:'unavailable'},headers:{}};
+      const inRes=makeRes();await route(punch,'post','/clock-in')(req,inRes);assert.equal(inRes.statusCode,200,JSON.stringify(inRes.body));
+      instant=end;
+      const outRes=makeRes();await route(punch,'post','/clock-out')(req,outRes);assert.equal(outRes.statusCode,200,JSON.stringify(outRes.body));
+      assert.equal(new Date(outRes.body.entry.clock_in_instant).toISOString(),new Date(start).toISOString());
+      assert.equal(new Date(outRes.body.entry.clock_out_instant).toISOString(),new Date(end).toISOString());
+      assert.deepEqual(await recurringPayrollReviewDays(app,id,past),[]);
+      assert.equal((await loadExtraHoursSummary(app,id,past)).summary.period.total_worked_hours,hours);
+    }
     // Cross-actor schedule saves need compatible key-share locks on actors.
     const future=(await owner.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date+21,'YYYY-MM-DD') AS day")).rows[0].day;
     const schedulePayload={state:'active',effective_date:future,days:[1,2,3,4,5],clock_in:'08:00',clock_out:'16:00',lunch_minutes:0};
@@ -410,6 +436,57 @@ async function main(){
       assert.match(rejected.body.error,/scope changed/);
       assert.equal((await owner.query('SELECT count(*)::int AS n FROM pay_period_approvals WHERE employee_id=9 AND payroll_finalized_at IS NOT NULL')).rows[0].n,0);
     }
+    // Remaining scoped write routes must reauthorize after the target
+    // transfer, before writing an approval or leave entry.
+    for(const [kind,url,body] of [
+      ['leave','/leave/submit-timecard-on-behalf',{employee_id:9,reason:'Transfer test'}],
+      ['supervisor','/supervisor/approve-timecard',{employee_id:9}],
+      ['override','/supervisor/override-employee-signoff',{employee_id:9,reason:'Transfer test'}],
+      ['leave','/leave',{employee_id:9,start_date:'2026-11-20',end_date:'2026-11-20',hours:1,leave_type:'vacation'}]
+    ]){
+      await owner.query('UPDATE employees SET department_id=10 WHERE id=9');
+      const before=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM pay_period_approvals WHERE employee_id=9) approvals,
+        (SELECT count(*)::int FROM leave_entries WHERE employee_id=9) leaves`)).rows[0];
+      let entered,resume;const authorized=new Promise(r=>entered=r),release=new Promise(r=>resume=r);let paused=false;
+      const deps={...shared,canAccessEmployee:async(_user,id,_perm,db=liveApp)=>{
+        assert.equal(Number(id),9);
+        const target=(await db.query('SELECT department_id FROM employees WHERE id=$1',[id])).rows[0];
+        if(!paused){paused=true;entered();await release;}
+        return target?.department_id===10;
+      }};
+      const scopedRouter=kind==='leave'?createLeaveRouter(deps):kind==='supervisor'?createSupervisorRouter(deps):express.Router();
+      if(kind==='override')installTimecardOverrides(scopedRouter,deps);
+      const rejected=makeRes(),request=route(scopedRouter,'post',url)({user:{id:1},body},rejected);
+      await Promise.race([authorized,request.then(()=>{throw Error('Returned before transfer barrier: '+url+' '+JSON.stringify(rejected.body));})]);
+      try{await owner.query('UPDATE employees SET department_id=20 WHERE id=9');}finally{resume();}
+      await request;
+      assert.equal(rejected.statusCode,403,url+' '+JSON.stringify(rejected.body));
+      const after=(await owner.query(`SELECT
+        (SELECT count(*)::int FROM pay_period_approvals WHERE employee_id=9) approvals,
+        (SELECT count(*)::int FROM leave_entries WHERE employee_id=9) leaves`)).rows[0];
+      assert.deepEqual(after,before);
+    }
+    // Two valid recovered days may be needed to validate previously approved
+    // extra hours. The first commits and payroll stays blocked until the second.
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,weekly_hours_cap) VALUES(14,'Test','Recover Extras',10,35);
+      INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(14,'2026-11-16',35,'synthetic-test') ON CONFLICT DO NOTHING;
+      INSERT INTO weekly_cap_extra_hours(employee_id,pay_period_start,week_number,extra_hours) VALUES(14,'2026-11-16',1,5);
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+      VALUES(14,1,'active','2026-11-16','2026-11-17',ARRAY[1,2]::smallint[],'08:00','13:00',0);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,status)
+      SELECT 14,d::date+time '08:00',d::date+time '18:00','closed' FROM generate_series('2026-11-18'::date,'2026-11-20'::date,interval '1 day') d;`);
+    const dayOne=await processDay(app,14,'2026-11-16',{enforceRecoveryWindow:false});
+    assert.equal(dayOne.state,'generated',JSON.stringify(dayOne));
+    assert.equal(dayOne.reason,'generated_pending_cap_extra_review');
+    assert((await loadExtraHoursSummary(app,14,period)).summary.period.cap_extra_invalid);
+    assert((await findGeneration(app,14,'2026-11-16')).entry_ids.length===1);
+    const dayTwo=await processDay(liveApp,14,'2026-11-17',{enforceRecoveryWindow:false});
+    assert.equal(dayTwo.state,'generated',JSON.stringify(dayTwo));
+    const recovered=(await loadExtraHoursSummary(app,14,period)).summary.period;
+    assert.equal(recovered.total_worked_hours,40);
+    assert(!recovered.cap_extra_invalid);
+    assert.equal((await owner.query("SELECT count(*)::int n FROM timeclock_audit_log WHERE target_id='14' AND action='recurring_time_generated'")).rows[0].n,2);
     // Non-holiday mixed coverage in both insertion orders. Equal split is
     // accepted; a second full day's work or leave reopens coverage.
     await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(11,'Test','Mixed',10);
@@ -474,6 +551,42 @@ async function main(){
       assert(Date.now()-started<2500,'Initial discovery lock timeout must be bounded');
       assert.equal((await app.query('SELECT 1 AS ok')).rows[0].ok,1);
     }finally{await discoveryBlocker.query('ROLLBACK');discoveryBlocker.release();}
+    // Real scheduler-to-ledger race: run two workers against the same recent
+    // synthetic shift, pause after reservation and inject an interruption.
+    // Scope discovery to this fixture; processDay and recordReview are real.
+    const recent='2026-12-15';
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(15,'Test','Worker Race',10);
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+      VALUES(15,1,'active','2026-12-15','2026-12-15',ARRAY[2]::smallint[],'08:00','16:00',0);
+      INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(15,'2026-11-16',NULL,'synthetic-test') ON CONFLICT DO NOTHING;`);
+    let reservationReached,resumeReservation;
+    const reserved=new Promise(r=>reservationReached=r),resume=new Promise(r=>resumeReservation=r);
+    const scopedWorker=(pool,interrupt=false)=>({connect:async()=>{
+      const c=await pool.connect();return {query:async(sql,args)=>{
+        if(sql.includes('FROM dates d CROSS JOIN bounds b')){const at=sql.lastIndexOf('WHERE r.state=');sql=sql.slice(0,at)+sql.slice(at).replace('WHERE r.state=', 'WHERE d.employee_id=15 AND r.state=');}
+        const result=await c.query(sql,args);
+        if(interrupt&&sql.includes('INSERT INTO recurring_generation_days')){
+          reservationReached();await resume;throw Error('Synthetic interruption after ledger reservation');
+        }
+        return result;
+      },release:()=>c.release()};
+    }});
+    const raceLog={warn(){},info(){},error(){}};
+    const workerA=runRecurringGeneration(scopedWorker(app,true),{enabled:true,log:raceLog});
+    await Promise.race([reserved,workerA.then(r=>{throw Error('Worker never reserved: '+JSON.stringify(r));})]);
+    try{
+      const workerB=await runRecurringGeneration(scopedWorker(liveApp),{enabled:true,log:raceLog});
+      assert.equal(workerB.generated,0);
+      assert(workerB.retry>0||workerB.errors>0,'Concurrent worker should observe lock contention');
+    }finally{resumeReservation();}
+    const interrupted=await workerA;assert(interrupted.errors>0);
+    assert.equal(await findGeneration(app,15,recent),null);
+    assert.equal((await owner.query('SELECT count(*)::int n FROM time_entries WHERE employee_id=15')).rows[0].n,0);
+    const restarted=await runRecurringGeneration(scopedWorker(liveApp),{enabled:true,log:raceLog});
+    assert.equal(restarted.generated,1,JSON.stringify(restarted));
+    assert.equal((await findGeneration(app,15,recent)).entry_ids.length,1);
+    assert.equal((await owner.query("SELECT count(*)::int n FROM timeclock_audit_log WHERE target_id='15' AND action='recurring_time_generated'")).rows[0].n,1);
+    assert.equal((await runRecurringGeneration(scopedWorker(app),{enabled:true,log:raceLog})).generated,0);
     // Synthetic 60-employee historical backlog, including failed review
     // persistence and two concurrent worker instances.
     await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id)

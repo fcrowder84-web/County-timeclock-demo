@@ -136,6 +136,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   assert.strictEqual(res.statusCode, 400);
   assert.strictEqual(res.body.error, 'You are not currently clocked in');
   const clockOutSql = queries.find((item) => item.text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz'))?.text || '';
+  assert.match(clockOutSql, /clock_out_instant=\$3::timestamptz/);
   assert.match(clockOutSql, /AND clock_out IS NULL AND pending_clock_out IS NULL/);
   assert.match(clockOutSql, /clock_in::date=\(\$3::timestamptz AT TIME ZONE 'America\/New_York'\)::date RETURNING \*/);
 
@@ -474,7 +475,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     await handlerFor(dayRouter,'post','/clock-in')(request,res);
     assert.strictEqual(res.statusCode,200);
     const inserted=dayQueries.find(({text})=>text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status,clock_in_instant)'));
-    assert.match(inserted.text,/VALUES\(\$1,\$2::timestamptz AT TIME ZONE 'America\/New_York','open'\)/);
+    assert.match(inserted.text,/VALUES\(\$1,\$2::timestamptz AT TIME ZONE 'America\/New_York','open',\$2::timestamptz\)/);
     assert.strictEqual(inserted.args[1].toISOString(),'2026-10-18T04:01:00.000Z');
     assert(dayQueries.some(({text,args})=>text.includes('FROM pay_period_approvals')
       &&args[1] instanceof Date&&args[1].toISOString()===inserted.args[1].toISOString()),
