@@ -233,6 +233,7 @@ function summarizeTimecard({
       intervals: [],
     };
     state.hasWork = true;
+    if(entry.dst_unresolved){daily.set(day,state);continue;}
 
     const inMs = timestampMs(entry.clock_in);
     // A requested clock-out has not been approved and cannot become payable.

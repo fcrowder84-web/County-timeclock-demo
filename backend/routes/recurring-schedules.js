@@ -40,7 +40,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       const payload=await scopedRead(req.user,async db=>{
       const result=await db.query(`SELECT e.id,e.first_name,e.last_name,e.active,e.is_active
         FROM employees e WHERE e.active=TRUE OR EXISTS
-        (SELECT 1 FROM recurring_schedule_revisions r WHERE r.employee_id=e.id)
+        (SELECT 1 FROM recurring_schedule_revisions r WHERE r.employee_id=e.id) OR EXISTS(SELECT 1 FROM time_entries te WHERE te.employee_id=e.id AND te.deleted_at IS NULL AND (recurring_resolved_instant(te.clock_in,te.clock_in_instant) IS NULL OR (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,te.clock_out_instant) IS NULL)))
         ORDER BY e.last_name,e.first_name,e.id`);
       const employees=[];
       for(const e of result.rows)if(await scope(req.user,e.id,db))employees.push(e);
@@ -78,11 +78,22 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
         UNION ALL SELECT to_char(g.work_date,'YYYY-MM-DD'),'review','coverage_changed',g.created_at,g.created_at
         FROM recurring_generation_days g WHERE g.employee_id=$1
         ORDER BY work_date DESC`,[id]);
-      if(!result.rows.length)return [];
-      const days=result.rows.map(r=>r.work_date);
-      const actionable=await recurringReviewDaysByEmployee(db,[id],{pay_period_start:days.at(-1),pay_period_end:days[0]},{dates:days,includeFuture:false});
-      const missing=new Set(actionable.get(id)||[]);
-      return result.rows.filter(r=>missing.has(r.work_date));
+      const recent=(await db.query(`SELECT to_char((now() AT TIME ZONE 'America/New_York')::date-31,'YYYY-MM-DD') AS start,
+        to_char((now() AT TIME ZONE 'America/New_York')::date-1,'YYYY-MM-DD') AS end`)).rows[0];
+      const rowsByDay=new Map(result.rows.map(r=>[r.work_date,r]));
+      const recentDates=await recurringReviewDaysByEmployee(db,[id],{pay_period_start:recent.start,pay_period_end:recent.end},{includeFuture:false});
+      for(const day of recentDates.get(id)||[])if(!rowsByDay.has(day))rowsByDay.set(day,{work_date:day,state:'review',reason:'missing_or_unverified_coverage',first_attempt_at:null,last_attempt_at:null});
+      const older=result.rows.filter(r=>r.work_date<recent.start);
+      const olderDates=older.map(r=>r.work_date);
+      const oldMissing=new Set();
+      // Query only bounded chunks of historical dates, not a multi-year date series.
+      for(let i=0;i<olderDates.length;i+=31){
+        const dates=olderDates.slice(i,i+31);
+        const action=await recurringReviewDaysByEmployee(db,[id],{pay_period_start:dates.at(-1),pay_period_end:dates[0]},{dates,includeFuture:false});
+        for(const day of action.get(id)||[])oldMissing.add(day);
+      }
+      const missing=new Set([...(recentDates.get(id)||[]),...oldMissing]);
+      return [...rowsByDay.values()].filter(r=>missing.has(r.work_date)).sort((a,b)=>b.work_date.localeCompare(a.work_date));
       });
       return res.json(rows);
     }catch(err){return fail(res,err);}
@@ -146,11 +157,11 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       client=await pool.connect();
       await client.query('BEGIN');
       const employee=(await client.query('SELECT id,department_id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[id])).rows[0];
-      if(!employee || (req.user.app_admin_scope!=='all' && !(Number(req.user.department_id)>0 && Number(req.user.department_id)===Number(employee.department_id))))throw Object.assign(new Error('Access denied'),{statusCode:403});
+      if(!await canAccessEmployee(req.user,id,['app_admin'],client,{lockActor:true}) || !employee || (req.user.app_admin_scope!=='all' && !(Number(req.user.department_id)>0 && Number(req.user.department_id)===Number(employee.department_id))))throw Object.assign(new Error('Access denied'),{statusCode:403});
       const period={pay_period_start:day,pay_period_end:day};
       const [before]=await loadCoverageRows(client,[id],period);
       if(!before)throw Object.assign(new Error('No scheduled workday on this date'),{statusCode:409});
-      if(acknowledge&&(req.body?.facts_token!==before.facts_token||before.live_generated))
+      if(acknowledge&&(req.body?.facts_token!==before.facts_token||before.live_generated||before.dst_uncertain))
         throw Object.assign(new Error('Day changed or has live generated punches; reload and correct before acknowledging'),{statusCode:409});
       const revision=selectedRevision((await client.query(`SELECT ${projection} FROM recurring_schedule_revisions r WHERE r.employee_id=$1 AND r.effective_date<=$2::date`,[id,day])).rows,day);
       if(!acknowledge&&(!revision||revision.state!=='active'||(revision.end_date&&day>revision.end_date)||!revision.days.includes(new Date(day+'T12:00:00Z').getUTCDay()||7)))throw Object.assign(new Error('No active scheduled workday on this date'),{statusCode:409});
@@ -162,7 +173,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       // Even a pre-generation skip acknowledges only the current coverage.
       // Later work or leave changes will invalidate the acknowledgement.
       const [after]=await loadCoverageRows(client,[id],period);
-      if(!after||after.live_generated)throw Object.assign(new Error('Correct remaining generated punches first'),{statusCode:409});
+      if(!after||after.live_generated||after.dst_uncertain)throw Object.assign(new Error('Correct remaining generated punches first'),{statusCode:409});
       // Simple skip must not approve questionable paid work/leave. Use the
       // explicit reviewed-hours acknowledgement for anything already paid.
       const totals=coverageTotals(after);
@@ -178,6 +189,57 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
     }catch(err){if(client)await client.query('ROLLBACK').catch(()=>{});return fail(res,err);}
     finally{if(client)client.release();}
   }
+  // Available even for employees without recurring schedules. Correction
+  // records explicitly verified ISO instants, without changing civil times.
+  router.get('/admin/recurring-schedules/:employeeId/timestamps',...gate,async(req,res)=>{
+    try{
+      const id=employeeId(req.params.employeeId),dates=enumerateDays(req.query.start,req.query.end);
+      const rows=await scopedRead(req.user,async db=>{
+        await requireScope(req.user,id,db);
+        return (await db.query(`SELECT id,to_char(clock_in,'YYYY-MM-DD"T"HH24:MI:SS.US') clock_in_wall,
+          to_char(clock_out,'YYYY-MM-DD"T"HH24:MI:SS.US') clock_out_wall,
+          recurring_resolved_instant(clock_in,clock_in_instant) resolved_in,
+          recurring_resolved_instant(clock_out,clock_out_instant) resolved_out
+          FROM time_entries WHERE employee_id=$1 AND deleted_at IS NULL AND clock_in::date BETWEEN $2::date AND $3::date
+          AND (recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
+            (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL)) ORDER BY clock_in,id`,
+          [id,dates[0],dates.at(-1)])).rows;
+      });
+      return res.json(rows);
+    }catch(err){return fail(res,err);}
+  });
+  router.post('/admin/recurring-schedules/:employeeId/resolve-timestamp',...gate,async(req,res)=>{
+    let client;
+    try{
+      const id=employeeId(req.params.employeeId),entryId=employeeId(req.body?.entry_id);
+      const reason=String(req.body?.reason||'').trim();
+      const valid=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)&&Number.isFinite(Date.parse(value));
+      const ci=req.body?.clock_in_instant,co=req.body?.clock_out_instant;
+      if(!valid(ci)||!valid(co)||!reason||reason.length>500)return res.status(400).json({error:'Both verified instants with UTC offsets and a reason are required'});
+      if(!await scope(req.user,id))return res.status(403).json({error:'Access denied'});
+      client=await pool.connect();await client.query('BEGIN');
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[id]);
+      if(!await canAccessEmployee(req.user,id,['app_admin'],client,{lockActor:true}))throw Object.assign(new Error('Access denied'),{statusCode:403});
+      const row=(await client.query(`SELECT id,clock_in_instant,clock_out_instant,to_char(clock_in,'YYYY-MM-DD') work_date,
+          to_char(clock_in,'YYYY-MM-DD"T"HH24:MI:SS.US') clock_in_wall,to_char(clock_out,'YYYY-MM-DD"T"HH24:MI:SS.US') clock_out_wall,
+          recurring_resolved_instant(clock_in,clock_in_instant) resolved_in,recurring_resolved_instant(clock_out,clock_out_instant) resolved_out
+          FROM time_entries WHERE id=$1 AND employee_id=$2 AND deleted_at IS NULL AND clock_out IS NOT NULL FOR UPDATE`,[entryId,id])).rows[0];
+      if(!row||row.resolved_in&&row.resolved_out)throw Object.assign(new Error('No unresolved closed punch found'),{statusCode:409});
+      const locked=await client.query(`SELECT 1 FROM pay_period_approvals WHERE employee_id=$1 AND $2::date BETWEEN pay_period_start AND pay_period_end
+        AND (employee_signed_at IS NOT NULL OR supervisor_approved_at IS NOT NULL OR payroll_finalized_at IS NOT NULL OR status NOT IN ('open','returned_to_employee'))`,[id,row.work_date]);
+      if(locked.rows.length)throw Object.assign(new Error('Return the timecard to an open editing stage first'),{statusCode:409});
+      const update=await client.query(`UPDATE time_entries SET clock_in_instant=$3::timestamptz,clock_out_instant=$4::timestamptz
+        WHERE id=$1 AND employee_id=$2 AND $3::timestamptz AT TIME ZONE 'America/New_York'=clock_in
+        AND $4::timestamptz AT TIME ZONE 'America/New_York'=clock_out AND $4::timestamptz>$3::timestamptz
+        AND (recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR recurring_resolved_instant(clock_in,clock_in_instant)=$3::timestamptz)
+        AND (recurring_resolved_instant(clock_out,clock_out_instant) IS NULL OR recurring_resolved_instant(clock_out,clock_out_instant)=$4::timestamptz) RETURNING id`,[entryId,id,ci,co]);
+      if(!update.rows.length)throw Object.assign(new Error('Verified instants must match the saved Eastern times and any already-known endpoint, with clock-out later than clock-in'),{statusCode:409});
+      await client.query(`INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details)
+        VALUES($1,'resolve_ambiguous_punch','time_entry',$2,$3)`,[req.user.id,String(entryId),{employee_id:id,prior:row,clock_in_instant:ci,clock_out_instant:co,reason}]);
+      await client.query('COMMIT');return res.json({message:'Verified punch instants saved'});
+    }catch(err){if(client)await client.query('ROLLBACK').catch(()=>{});if(['23P01','23514'].includes(err.code))err.statusCode=409;return fail(res,err);}
+    finally{if(client)client.release();}
+  });
   router.post('/admin/recurring-schedules/:employeeId/suppress',...gate,(req,res)=>resolveDay(req,res));
   router.post('/admin/recurring-schedules/:employeeId/acknowledge',...gate,(req,res)=>resolveDay(req,res,{acknowledge:true}));
   router.post('/admin/recurring-schedules/:employeeId',...gate,async(req,res)=>{
@@ -188,6 +250,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       client=await pool.connect();
       await client.query('BEGIN');
       const employee=await client.query("SELECT id,department_id,active,is_active FROM employees WHERE id=$1 FOR NO KEY UPDATE",[id]);
+      if(!await canAccessEmployee(req.user,id,['app_admin'],client,{lockActor:true}))throw Object.assign(new Error('Access denied'),{statusCode:403});
       const e=employee.rows[0];
       if(!e){await client.query('ROLLBACK');return res.status(404).json({error:'Employee not found'});}
       // Recheck the locked employee's department, without relying on an earlier read.

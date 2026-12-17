@@ -23,6 +23,7 @@ function installTimecardOverrides(router, {
       client = await pool.connect();
       await client.query('BEGIN');
       await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
+        if(!await canAccessEmployee(req.user,employeeId,['approve_timecard'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
       const approval = await client.query(
         `SELECT status,supervisor_approved_at,payroll_finalized_at FROM pay_period_approvals
           WHERE employee_id=$1 AND pay_period_start=$2::date AND pay_period_end=$3::date
@@ -86,6 +87,7 @@ function installTimecardOverrides(router, {
       client=await pool.connect();
       await client.query('BEGIN');
       await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
+        if(!await canAccessEmployee(req.user,employeeId,['approve_timecard'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
       const existing=await client.query(
         `SELECT * FROM pay_period_approvals WHERE employee_id=$1
           AND pay_period_start=$2::date AND pay_period_end=$3::date

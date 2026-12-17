@@ -16,23 +16,23 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
   async function punchCooldown(employeeId, db = pool, at = null) {
     const result = await db.query(
       `SELECT clock_in,clock_out,
-              GREATEST(clock_in,COALESCE(clock_out,clock_in)) AS last_punch_at,
+              GREATEST(COALESCE(recurring_resolved_instant(clock_in,clock_in_instant),clock_in AT TIME ZONE 'America/New_York'),COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),clock_out AT TIME ZONE 'America/New_York')) AS last_punch_at,
               CASE WHEN clock_in::date=(COALESCE($3::timestamptz,statement_timestamp()) AT TIME ZONE 'America/New_York')::date
                 THEN GREATEST(
                   0,
                   CEIL(EXTRACT(EPOCH FROM (
-                    GREATEST(clock_in,COALESCE(clock_out,clock_in))
+                    GREATEST(COALESCE(recurring_resolved_instant(clock_in,clock_in_instant),clock_in AT TIME ZONE 'America/New_York'),COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),clock_out AT TIME ZONE 'America/New_York'))
                     + ($2::int * INTERVAL '1 second')
-                    - (COALESCE($3::timestamptz,statement_timestamp()) AT TIME ZONE 'America/New_York')
+                    - COALESCE($3::timestamptz,statement_timestamp())
                   )))
                 )::int
                 ELSE 0 END AS remaining_seconds,
-              GREATEST(clock_in,COALESCE(clock_out,clock_in))
+              GREATEST(COALESCE(recurring_resolved_instant(clock_in,clock_in_instant),clock_in AT TIME ZONE 'America/New_York'),COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),clock_out AT TIME ZONE 'America/New_York'))
                 + ($2::int * INTERVAL '1 second') AS cooldown_until
          FROM time_entries
         WHERE employee_id=$1
           AND deleted_at IS NULL
-        ORDER BY GREATEST(clock_in,COALESCE(clock_out,clock_in)) DESC
+        ORDER BY GREATEST(COALESCE(recurring_resolved_instant(clock_in,clock_in_instant),clock_in AT TIME ZONE 'America/New_York'),COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),clock_out AT TIME ZONE 'America/New_York')) DESC
         LIMIT 1`,
       [employeeId,PUNCH_COOLDOWN_SECONDS,at],
     );
@@ -232,7 +232,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
            to_char(clock_in,'MM/DD/YYYY HH12:MI AM') AS clock_in_display,
            CASE WHEN clock_out IS NULL THEN NULL ELSE to_char(clock_out,'MM/DD/YYYY HH12:MI AM') END AS clock_out_display,
            CASE WHEN clock_out IS NULL THEN NULL
-                ELSE ROUND((EXTRACT(EPOCH FROM (clock_out-clock_in))/3600)::numeric,2)
+                ELSE ROUND((EXTRACT(EPOCH FROM (recurring_resolved_instant(clock_out,clock_out_instant)-recurring_resolved_instant(clock_in,clock_in_instant)))/3600)::numeric,2)
            END AS hours_worked
          FROM time_entries
         WHERE employee_id=$1
@@ -488,7 +488,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       }
 
       const result = await client.query(
-        `INSERT INTO time_entries(employee_id,clock_in,status) VALUES($1,$2::timestamptz AT TIME ZONE 'America/New_York','open') RETURNING *`,
+        `INSERT INTO time_entries(employee_id,clock_in,status,clock_in_instant) VALUES($1,$2::timestamptz AT TIME ZONE 'America/New_York','open',$2::timestamptz) RETURNING *`,
         [req.user.id,punchAt],
       );
       await client.query('COMMIT');
@@ -555,7 +555,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       const finalCooldown=await punchCooldown(req.user.id,client,punchAt);
       if(finalCooldown.active){await client.query('ROLLBACK');return cooldownResponse(res,finalCooldown);}
       const result = await client.query(
-        `UPDATE time_entries SET clock_out=$3::timestamptz AT TIME ZONE 'America/New_York',status='closed'
+        `UPDATE time_entries SET clock_out=$3::timestamptz AT TIME ZONE 'America/New_York',status='closed',clock_out_instant=$3::timestamptz
           WHERE id=$1 AND employee_id=$2 AND deleted_at IS NULL
             AND clock_out IS NULL AND pending_clock_out IS NULL
             AND clock_in::date=($3::timestamptz AT TIME ZONE 'America/New_York')::date RETURNING *`,

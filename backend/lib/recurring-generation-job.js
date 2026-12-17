@@ -40,12 +40,12 @@ async function processDay(pool,employeeId,day,{enforceRecoveryWindow=true}={}){
     const result=await persistCandidate(client,{employeeId,plan});
     if(result.state==='generated'){
       // Verify the full existing payroll summary including historical caps
-      // before the transaction can commit. Missing history, invalid extras
-      // or unexpected calculation errors must not produce payroll records.
+      // before commit. Missing history or calculation errors still roll back.
       const {summary}=await loadExtraHoursSummary(client,employeeId,period);
-      if(summary.period.cap_extra_invalid){
-        await client.query('ROLLBACK');return {...plan,state:'review',reason:'invalid_cap_extra'};
-      }
+      // Approved extras may only become valid after several missing shifts
+      // are recovered. Persist independently valid hours; signoff, approval,
+      // finalization and print/export continue to block invalid extras.
+      if(summary.period.cap_extra_invalid)result.reason='generated_pending_cap_extra_review';
     }
     await client.query('COMMIT');
     return {...result,work_date:day};

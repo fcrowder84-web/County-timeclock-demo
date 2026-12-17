@@ -66,6 +66,7 @@ function coverageNeedsReview(row){
   // Never acknowledge overlapping live generated punches. Correct/void them
   // first. Acknowledgements match exact input facts, never merely a date.
   if(row.live_generated)return row.dst_uncertain||row.employment_uncertain||work!==net||leave>0;
+  if(row.dst_uncertain)return true; // Cannot acknowledge an unknown instant.
   if(row.acknowledged)return false;
   if(row.dst_uncertain||row.employment_uncertain||row.disposition==='suppressed')return true;
   if(findFixedHoliday(row.work_date)&&row.disposition!=='generated'){
@@ -94,22 +95,22 @@ async function loadCoverageRows(db,ids,period,{includeFuture=true,dates=null}={}
     COALESCE(gr.id,r.id)::text AS revision_id,r.id::text AS current_revision_id,
     EXISTS(SELECT 1 FROM recurring_employment_gaps gap WHERE gap.employee_id=c.employee_id
       AND (gap.start_date IS NULL OR gap.start_date<=c.day) AND (gap.end_date IS NULL OR gap.end_date>=c.day)) employment_uncertain,
-    EXISTS(SELECT 1 FROM time_entries te CROSS JOIN LATERAL (VALUES(te.clock_in),(te.clock_out)) v(t)
+    EXISTS(SELECT 1 FROM time_entries te
       WHERE te.employee_id=c.employee_id AND te.deleted_at IS NULL AND te.clock_in>=c.day AND te.clock_in<c.day+interval '1 day'
-      AND ((v.t AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York'<>v.t
-        OR (((v.t AT TIME ZONE 'America/New_York')-interval '1 hour') AT TIME ZONE 'America/New_York')=v.t
-        OR (((v.t AT TIME ZONE 'America/New_York')+interval '1 hour') AT TIME ZONE 'America/New_York')=v.t)) dst_uncertain,
-    COALESCE((SELECT jsonb_agg(jsonb_build_array(te.id,te.clock_in,te.clock_out,EXTRACT(EPOCH FROM te.deleted_at)) ORDER BY te.id)
+      AND (recurring_resolved_instant(te.clock_in,te.clock_in_instant) IS NULL OR
+        (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,te.clock_out_instant) IS NULL))) dst_uncertain,
+    (SELECT count(*) FROM recurring_coverage_changes ch WHERE ch.employee_id=c.employee_id AND ch.starts_on<=c.day AND (ch.ends_on IS NULL OR ch.ends_on>=c.day)) AS input_revision,
+    COALESCE((SELECT jsonb_agg(jsonb_build_array(te.id,te.clock_in,te.clock_out,EXTRACT(EPOCH FROM te.clock_in_instant),EXTRACT(EPOCH FROM te.clock_out_instant),EXTRACT(EPOCH FROM te.deleted_at)) ORDER BY te.id)
       FROM time_entries te WHERE te.employee_id=c.employee_id AND te.clock_in>=c.day AND te.clock_in<c.day+interval '1 day'),'[]'::jsonb) punch_facts,
     COALESCE((SELECT jsonb_agg(jsonb_build_array(l.leave_type,l.status,l.quarter_hours) ORDER BY l.leave_type,l.status,l.quarter_hours) FROM leave_entries l WHERE l.employee_id=c.employee_id AND l.leave_date=c.day),'[]'::jsonb) leave_facts,
     EXTRACT(EPOCH FROM (COALESCE(gr.clock_out,r.clock_out)-COALESCE(gr.clock_in,r.clock_in)))/60
       -COALESCE(gr.lunch_minutes,r.lunch_minutes) AS expected_minutes,
     EXISTS(SELECT 1 FROM recurring_generation_entries m JOIN time_entries te ON te.id=m.time_entry_id
       WHERE m.generation_id=g.id AND te.deleted_at IS NULL) live_generated,
-    COALESCE((SELECT jsonb_agg(jsonb_build_object('clock_in',te.clock_in AT TIME ZONE 'America/New_York',
-      'clock_out',te.clock_out AT TIME ZONE 'America/New_York','entry_date_iso',to_char(te.clock_in,'YYYY-MM-DD')) ORDER BY te.id)
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('clock_in',recurring_resolved_instant(te.clock_in,te.clock_in_instant),
+      'clock_out',recurring_resolved_instant(te.clock_out,te.clock_out_instant),'entry_date_iso',to_char(te.clock_in,'YYYY-MM-DD')) ORDER BY te.id)
       FROM time_entries te WHERE te.employee_id=c.employee_id AND te.deleted_at IS NULL
-      AND te.clock_in>=c.day AND te.clock_in<c.day+interval '1 day' AND te.clock_out>te.clock_in),'[]'::jsonb) entries,
+      AND te.clock_in>=c.day AND te.clock_in<c.day+interval '1 day' AND recurring_resolved_instant(te.clock_out,te.clock_out_instant)>recurring_resolved_instant(te.clock_in,te.clock_in_instant)),'[]'::jsonb) entries,
     COALESCE((SELECT SUM(l.quarter_hours)*15 FROM leave_entries l WHERE l.employee_id=c.employee_id
       AND l.leave_date=c.day AND l.status='approved'),0) approved_leave_minutes,
     COALESCE((SELECT SUM(l.quarter_hours)*15 FROM leave_entries l WHERE l.employee_id=c.employee_id
@@ -135,15 +136,24 @@ async function coverageByEmployee(db,ids,period,options){
   return groupDates((await loadCoverageRows(db,ids,period,options)).filter(coverageNeedsReview));
 }
 async function unresolvedRecurringDays(db,id,period,options){return (await coverageByEmployee(db,[id],period,options)).get(Number(id))||[];}
+async function unresolvedTimestampDays(db,ids,period){
+  if(!ids.length)return new Map();
+  const r=await db.query(`SELECT DISTINCT employee_id,to_char(clock_in,'YYYY-MM-DD') work_date FROM time_entries
+    WHERE employee_id=ANY($1::int[]) AND deleted_at IS NULL AND clock_in >= $2::date AND clock_in < ($3::date+interval '1 day')
+      AND (recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
+        (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL))
+    ORDER BY employee_id,work_date`,[ids,period.pay_period_start,period.pay_period_end]);
+  return groupDates(r.rows);
+}
 async function recurringReviewDaysByEmployee(db,ids,period,options){
-  const [conflicts,coverage]=await Promise.all([conflictsByEmployee(db,ids,period),coverageByEmployee(db,ids,period,options)]);
-  return new Map(ids.map(id=>[Number(id),[...new Set([...(conflicts.get(Number(id))||[]),...(coverage.get(Number(id))||[])])].sort()]));
+  const [conflicts,coverage,timestamps]=await Promise.all([conflictsByEmployee(db,ids,period),coverageByEmployee(db,ids,period,options),unresolvedTimestampDays(db,ids,period)]);
+  return new Map(ids.map(id=>[Number(id),[...new Set([...(conflicts.get(Number(id))||[]),...(coverage.get(Number(id))||[]),...(timestamps.get(Number(id))||[])])].sort()]));
 }
 async function recurringPayrollReviewDays(db,id,period,options){return (await recurringReviewDaysByEmployee(db,[id],period,options)).get(Number(id))||[];}
 recurringPayrollReviewDays.batch=recurringReviewDaysByEmployee;
 async function assertRecurringReadyForSignoff(check,db,id,period){
   if(!check)return;
   const dates=await check(db,id,period);
-  if(dates.length)throw Object.assign(new Error('Scheduled time needs review on '+dates.join(', ')+'. Generate, correct, or document a skipped or short workday before signing or approving.'),{statusCode:409});
+  if(dates.length)throw Object.assign(new Error('Scheduled coverage or punch timestamps need review on '+dates.join(', ')+'. Generate, correct, or document a skipped or short workday before signing or approving.'),{statusCode:409});
 }
-module.exports={recurringConflictDays,displayedRecurringConflictDays,visibleRecurringConflictDays,unresolvedRecurringDays,recurringPayrollReviewDays,recurringReviewDaysByEmployee,assertRecurringReadyForSignoff,recurringRosterPredicate,coverageNeedsReview,coverageTotals,loadCoverageRows};
+module.exports={recurringConflictDays,displayedRecurringConflictDays,visibleRecurringConflictDays,unresolvedRecurringDays,recurringPayrollReviewDays,recurringReviewDaysByEmployee,assertRecurringReadyForSignoff,recurringRosterPredicate,coverageNeedsReview,coverageTotals,loadCoverageRows,unresolvedTimestampDays};

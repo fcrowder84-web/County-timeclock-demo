@@ -1,6 +1,8 @@
 -- Immutable schedule revisions and generation provenance; migration creates no punches or approvals.
 BEGIN;
 SET LOCAL search_path=public,pg_catalog;
+SET LOCAL lock_timeout='2s';
+SET LOCAL statement_timeout='60s';
 -- Serialize installers and reject partially installed or incompatible objects.
 SELECT pg_advisory_xact_lock(84725,24);
 CREATE TABLE IF NOT EXISTS recurring_schema_version (
@@ -11,7 +13,7 @@ DO $migration$
 DECLARE previous_signature text;
 actual_signature text;
 BEGIN
-  SELECT schema_signature INTO previous_signature FROM recurring_schema_version WHERE version=1;
+  SELECT schema_signature INTO previous_signature FROM recurring_schema_version WHERE version=2;
   IF previous_signature IS NULL THEN
 CREATE TABLE recurring_schedule_revisions (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -121,27 +123,117 @@ CREATE TABLE recurring_coverage_acknowledgments (
 CREATE INDEX recurring_coverage_ack_date_idx ON recurring_coverage_acknowledgments(employee_id,work_date,id DESC);
 GRANT SELECT, INSERT ON recurring_coverage_acknowledgments TO timeclock_app;
 GRANT USAGE, SELECT ON SEQUENCE recurring_coverage_acknowledgments_id_seq TO timeclock_app;
-  END IF;
-  -- Compare catalog-derived structure and privileges on retries. Do not
-  -- silently accept a table that merely has the same name.
-  SELECT md5(jsonb_build_object(
+-- Preserve actual instants for clock punches. Legacy/manual wall times are
+-- resolved only when there is exactly one Eastern occurrence. No guessing
+-- at repeated or nonexistent civil times.
+ALTER TABLE time_entries ADD COLUMN clock_in_instant timestamptz,
+  ADD COLUMN clock_out_instant timestamptz;
+CREATE FUNCTION recurring_resolved_instant(wall timestamp,verified timestamptz)
+RETURNS timestamptz LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $instant$
+  SELECT CASE WHEN wall IS NULL THEN NULL
+    WHEN verified IS NOT NULL AND verified AT TIME ZONE 'America/New_York'=wall THEN verified
+    WHEN (wall AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York'<>wall
+      OR (((wall AT TIME ZONE 'America/New_York')-interval '1 hour') AT TIME ZONE 'America/New_York')=wall
+      OR (((wall AT TIME ZONE 'America/New_York')+interval '1 hour') AT TIME ZONE 'America/New_York')=wall
+      THEN NULL ELSE wall AT TIME ZONE 'America/New_York' END
+$instant$;
+CREATE FUNCTION recurring_clear_stale_punch_instants() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $clear$
+BEGIN
+  IF NEW.clock_in IS DISTINCT FROM OLD.clock_in AND NEW.clock_in_instant IS NOT DISTINCT FROM OLD.clock_in_instant THEN NEW.clock_in_instant=NULL; END IF;
+  IF NEW.clock_out IS DISTINCT FROM OLD.clock_out AND NEW.clock_out_instant IS NOT DISTINCT FROM OLD.clock_out_instant THEN NEW.clock_out_instant=NULL; END IF;
+  RETURN NEW;
+END $clear$;
+CREATE TRIGGER recurring_clear_stale_instants BEFORE UPDATE ON time_entries FOR EACH ROW EXECUTE FUNCTION recurring_clear_stale_punch_instants();
+ALTER TABLE time_entries ADD CONSTRAINT recurring_punch_instants_match_wall CHECK (
+  (clock_in_instant IS NULL OR clock_in_instant AT TIME ZONE 'America/New_York'=clock_in)
+  AND (clock_out_instant IS NULL OR (clock_out IS NOT NULL AND clock_out_instant AT TIME ZONE 'America/New_York'=clock_out)));
+-- Known instants govern order and overlap; legacy unresolved endpoints
+-- retain wall ordering and are separately blocked from payable output.
+ALTER TABLE time_entries DROP CONSTRAINT IF EXISTS time_entries_clock_order_check;
+ALTER TABLE time_entries ADD CONSTRAINT time_entries_clock_order_check CHECK (
+  deleted_at IS NOT NULL OR clock_out IS NULL OR
+  CASE WHEN recurring_resolved_instant(clock_in,clock_in_instant) IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NOT NULL
+    THEN recurring_resolved_instant(clock_out,clock_out_instant)>recurring_resolved_instant(clock_in,clock_in_instant)
+    ELSE clock_out>clock_in END);
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+ALTER TABLE time_entries DROP CONSTRAINT IF EXISTS time_entries_no_active_overlap;
+ALTER TABLE time_entries ADD CONSTRAINT time_entries_no_active_overlap
+  EXCLUDE USING gist (employee_id WITH =,
+     tstzrange(recurring_resolved_instant(clock_in,clock_in_instant),
+       COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),(clock_in::date+interval '1 day') AT TIME ZONE 'America/New_York'),'[)') WITH &&)
+  WHERE (deleted_at IS NULL AND recurring_resolved_instant(clock_in,clock_in_instant) IS NOT NULL
+    AND (clock_out IS NULL OR recurring_resolved_instant(clock_out,clock_out_instant) IS NOT NULL))
+  DEFERRABLE INITIALLY DEFERRED;
+-- Append-only relevant-input change history blocks A->B->A acknowledgement
+-- resurrection. Date ranges handle effective-dated configuration changes.
+CREATE TABLE recurring_coverage_changes (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  employee_id integer NOT NULL REFERENCES employees(id),
+  starts_on date NOT NULL,
+  ends_on date,
+  CHECK(ends_on IS NULL OR ends_on>=starts_on)
+);
+CREATE INDEX recurring_coverage_changes_lookup ON recurring_coverage_changes(employee_id,starts_on,ends_on);
+GRANT SELECT ON recurring_coverage_changes TO timeclock_app;
+CREATE FUNCTION recurring_record_coverage_change() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $change$
+DECLARE facts jsonb; d date; e integer;
+BEGIN
+  IF TG_OP='UPDATE' AND to_jsonb(NEW)=to_jsonb(OLD) THEN RETURN NEW; END IF;
+  FOR facts IN SELECT value FROM jsonb_array_elements(jsonb_build_array(CASE WHEN TG_OP='INSERT' THEN NULL ELSE to_jsonb(OLD) END,CASE WHEN TG_OP='DELETE' THEN NULL ELSE to_jsonb(NEW) END)) LOOP
+    IF facts IS NULL OR facts='null'::jsonb THEN CONTINUE; END IF;
+    e=(facts->>'employee_id')::integer;
+    d=COALESCE((facts->>TG_ARGV[0])::date,'-infinity'::date);
+    INSERT INTO public.recurring_coverage_changes(employee_id,starts_on,ends_on)
+      VALUES(e,d,CASE WHEN TG_ARGV[1]='day' THEN d ELSE NULL END);
+  END LOOP;
+  IF TG_OP='DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END $change$;
+REVOKE ALL ON FUNCTION recurring_record_coverage_change() FROM PUBLIC;
+CREATE TRIGGER recurring_coverage_punch_change AFTER INSERT OR UPDATE OR DELETE ON time_entries FOR EACH ROW EXECUTE FUNCTION recurring_record_coverage_change('clock_in','day');
+CREATE TRIGGER recurring_coverage_leave_change AFTER INSERT OR UPDATE OR DELETE ON leave_entries FOR EACH ROW EXECUTE FUNCTION recurring_record_coverage_change('leave_date','day');
+CREATE TRIGGER recurring_coverage_waiver_change AFTER INSERT OR UPDATE OR DELETE ON forced_lunch_waivers FOR EACH ROW EXECUTE FUNCTION recurring_record_coverage_change('work_date','day');
+CREATE TRIGGER recurring_coverage_lunch_change AFTER INSERT OR UPDATE OR DELETE ON forced_lunch_setting_history FOR EACH ROW EXECUTE FUNCTION recurring_record_coverage_change('effective_date','range');
+CREATE TRIGGER recurring_coverage_schedule_change AFTER INSERT OR UPDATE OR DELETE ON recurring_schedule_revisions FOR EACH ROW EXECUTE FUNCTION recurring_record_coverage_change('effective_date','range');
+CREATE TRIGGER recurring_coverage_employment_change AFTER INSERT OR UPDATE OR DELETE ON recurring_employment_gaps FOR EACH ROW EXECUTE FUNCTION recurring_record_coverage_change('start_date','range');
+CREATE FUNCTION recurring_schema_signature() RETURNS text LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $signature$
+SELECT md5(jsonb_build_object(
     'relations',(SELECT jsonb_agg(jsonb_build_array(c.relname,c.relkind,c.relacl::text) ORDER BY c.relname)
       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND c.relname LIKE 'recurring_%'),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname='time_entries')),
     'columns',(SELECT jsonb_agg(jsonb_build_array(c.relname,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,
       pg_get_expr(d.adbin,d.adrelid)) ORDER BY c.relname,a.attnum)
       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
       LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
-      WHERE n.nspname='public' AND c.relname LIKE 'recurring_%' AND a.attnum>0 AND NOT a.attisdropped),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname='time_entries') AND a.attnum>0 AND NOT a.attisdropped),
     'constraints',(SELECT jsonb_agg(jsonb_build_array(c.relname,k.conname,pg_get_constraintdef(k.oid)) ORDER BY c.relname,k.conname)
       FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND c.relname LIKE 'recurring_%'),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname='time_entries')),
     'indexes',(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes WHERE schemaname='public' AND tablename LIKE 'recurring_%'),
-    'trigger',(SELECT jsonb_build_array(pg_get_triggerdef(oid),tgenabled) FROM pg_trigger WHERE tgrelid='public.employees'::regclass AND tgname='recurring_employment_status'),
-    'function',(SELECT jsonb_build_array(pg_get_functiondef(oid),proacl::text) FROM pg_proc WHERE oid='public.recurring_record_employment_gap()'::regprocedure)
-  )::text) INTO actual_signature;
+    'triggers',(SELECT jsonb_agg(jsonb_build_array(tgname,pg_get_triggerdef(oid),tgenabled) ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'recurring_%'),
+    'functions',(SELECT jsonb_agg(jsonb_build_array(proname,pg_get_functiondef(p.oid),proacl::text) ORDER BY proname) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND proname LIKE 'recurring_%')
+  )::text);
+$signature$;
+GRANT SELECT ON recurring_schema_version TO timeclock_app;
+CREATE FUNCTION recurring_schema_ready() RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $ready$
+ SELECT COALESCE((SELECT schema_signature=public.recurring_schema_signature() FROM public.recurring_schema_version WHERE version=2),false)
+   AND (has_table_privilege(current_user,'public.time_entries','SELECT') AND has_table_privilege(current_user,'public.time_entries','INSERT') AND has_table_privilege(current_user,'public.time_entries','UPDATE'))
+   AND (has_table_privilege(current_user,'public.recurring_generation_days','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_days','INSERT'))
+   AND (has_table_privilege(current_user,'public.recurring_generation_entries','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_entries','INSERT'))
+   AND (has_table_privilege(current_user,'public.recurring_coverage_acknowledgments','SELECT') AND has_table_privilege(current_user,'public.recurring_coverage_acknowledgments','INSERT'))
+   AND (has_table_privilege(current_user,'public.recurring_coverage_changes','SELECT'))
+   AND (has_table_privilege(current_user,'public.recurring_employment_gaps','SELECT'))
+   AND (has_table_privilege(current_user,'public.recurring_schedule_revisions','SELECT') AND has_table_privilege(current_user,'public.recurring_schedule_revisions','INSERT'))
+   AND (has_table_privilege(current_user,'public.recurring_generation_reviews','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_reviews','INSERT') AND has_table_privilege(current_user,'public.recurring_generation_reviews','UPDATE'))
+   AND has_table_privilege(current_user,'public.timeclock_audit_log','INSERT')
+   AND has_sequence_privilege(current_user,'public.recurring_schedule_revisions_id_seq','USAGE')
+   AND has_sequence_privilege(current_user,'public.recurring_generation_days_id_seq','USAGE')
+   AND has_sequence_privilege(current_user,'public.recurring_coverage_acknowledgments_id_seq','USAGE')
+   AND (has_table_privilege(current_user,'public.recurring_generation_scan_cursor','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_scan_cursor','INSERT') AND has_table_privilege(current_user,'public.recurring_generation_scan_cursor','UPDATE'));
+$ready$;
+  END IF;
+  SELECT public.recurring_schema_signature() INTO actual_signature;
   IF previous_signature IS NULL THEN
-    INSERT INTO recurring_schema_version VALUES(1,actual_signature);
+    INSERT INTO recurring_schema_version VALUES(2,actual_signature);
   ELSIF previous_signature<>actual_signature THEN
     RAISE EXCEPTION 'Recurring schema differs from recorded migration; refusing retry';
   END IF;

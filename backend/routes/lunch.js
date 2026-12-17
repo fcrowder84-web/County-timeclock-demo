@@ -108,6 +108,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
         }
 
         const employee = await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [employeeId]);
+        if(!await canAccessEmployee(req.user,employeeId,['manage_employee_lunch_settings'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
         if (!employee.rows.length) {
           await client.query('ROLLBACK');
           return res.status(404).json({ error: 'Employee not found' });
@@ -313,6 +314,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
         client = await pool.connect();
         await client.query('BEGIN');
         await lockEmployeeMutation(client,target.rows[0].employee_id);
+        if(!await canAccessEmployee(req.user,target.rows[0].employee_id,['approve_lunch_waiver'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
         const locked = await client.query('SELECT * FROM forced_lunch_waiver_requests WHERE id=$1 FOR UPDATE', [requestId]);
         const request = locked.rows[0];
         if (!request || request.status !== 'pending') {
@@ -385,6 +387,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
         client = await pool.connect();
         await client.query('BEGIN');
         const employee = await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [employeeId]);
+        if(!await canAccessEmployee(req.user,employeeId,['approve_lunch_waiver'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
         if (!employee.rows.length) {
           await client.query('ROLLBACK');
           return res.status(404).json({ error: 'Employee not found' });

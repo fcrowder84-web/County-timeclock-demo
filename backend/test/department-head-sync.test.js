@@ -27,11 +27,12 @@ function database(initial=[]){
       assert(transaction,'all synchronization writes/reads must use the transaction client');
       const state=transaction;
       if(q.startsWith('SET LOCAL '))return {rows:[]};
-      if(q==='SELECT pg_try_advisory_xact_lock(84725,1) AS acquired')return {rows:[{acquired:!db.busyDirectory}]};
+      if(q==='SELECT pg_try_advisory_xact_lock(84726,hashtext($1)) AS acquired')return {rows:[{acquired:!db.busyDirectory}]};
       if(q.startsWith("SELECT id FROM employees WHERE (auth_source='portal'")&&q.endsWith('ORDER BY id FOR NO KEY UPDATE NOWAIT')){if(db.busyEmployee)throw Object.assign(new Error('busy employee'),{code:'55P03'});return {rows:state.employees.map(e=>({id:e.id})).sort((a,b)=>a.id-b.id)};}
       if(q.includes('FROM departments')||q.startsWith('INSERT INTO departments'))return {rows:[{id:args[0]||10}]};
       if(q.startsWith('SELECT COUNT(*)'))return {rows:[{count:state.employees.filter(e=>e.active).length}]};
-      if(q.includes('FROM employees WHERE portal_user_id=$1'))return {rows:state.employees.filter(e=>e.portal_user_id===args[0])};
+      if(q.includes('FROM employees WHERE portal_user_id=$1')){if(db.busyEmployee)throw Object.assign(new Error('busy employee'),{code:'55P03'});return {rows:state.employees.filter(e=>e.portal_user_id===args[0])};}
+      if(q.startsWith('SELECT id')&&q.includes('FROM employees WHERE id=$1 FOR NO KEY UPDATE'))return {rows:state.employees.filter(e=>e.id===args[0])};
       if(q.includes('FROM employees WHERE portal_user_id IS NULL'))return {rows:state.employees.filter(e=>!e.portal_user_id&&e.employee_number===args[0])};
       if(q.startsWith('UPDATE employees SET portal_user_id=')){
         const row=state.employees.find(e=>e.id===args[13]);assert(row);
@@ -46,12 +47,13 @@ function database(initial=[]){
         state.employees.push(row);return {rows:[{...row}]};
       }
       if(q.startsWith('UPDATE employees SET active=FALSE')){
-        const removed=state.employees.filter(e=>e.active&&!args[0].includes(e.portal_user_id));
+        const removed=state.employees.filter(e=>e.active&&e.id===args[0]&&e.portal_user_id===args[1]);
         removed.forEach(e=>{e.active=false;});return {rows:removed,rowCount:removed.length};
       }
+      if(q.startsWith("UPDATE employees SET portal_permissions='[]'")){const e=state.employees.find(e=>e.id===args[0]);Object.assign(e,{active:false,is_active:false,portal_permissions:[],role:'employee',app_admin_scope:'own'});return {rows:[]};}
       if(q.startsWith('UPDATE department_heads')){
         for(const h of state.heads){
-          const remove=q.includes('employee_id=ANY') ? args[0].includes(h.employee_id)
+          const remove=q.includes('WHERE employee_id=$1 AND active=TRUE') ? h.employee_id===args[0] : q.includes('employee_id=ANY') ? args[0].includes(h.employee_id)
             :q.includes('department_id<>$2') ? h.employee_id===args[0]&&(h.department_id!==args[1]||args[2]===false)
             :h.department_id===args[0]&&h.employee_id!==args[1];
           if(remove)h.active=false;
@@ -71,8 +73,10 @@ function database(initial=[]){
   };
   db.pool={
     connect:async()=>client,
-    async query(sql){
-      assert.match(sql,/portal_directory_sync_log/,'only directory logging may use the pool');
+    async query(sql,args=[]){
+      if(sql.startsWith('SELECT COUNT(*)'))return {rows:[{count:committed.employees.filter(e=>e.active).length}]};
+      if(sql.startsWith('SELECT id,portal_user_id::text'))return {rows:committed.employees.filter(e=>e.active&&!args[0].includes(e.portal_user_id))};
+      assert.match(sql,/portal_directory_sync_log/,'only directory logging and snapshot roster reads may use the pool');
       return {rows:[{id:1}]};
     },
   };
@@ -154,13 +158,31 @@ function checkRoles(db){
     const refresh=vm.runInNewContext(refreshSource+';refreshPortalAuthorization',{
       pool:db.pool,PORTAL_AUTH_CACHE_TTL_MS:60000,portalAuthorizationCache:new Map(),
       PORTAL_DIRECTORY_URL:'https://portal.test/directory',PORTAL_DIRECTORY_API_KEY:'test',
-      fetchPortalAuthorization:async()=>current,syncPortalUser:api.syncPortalUser,
+      fetchPortalAuthorization:async()=>current,syncPortalUser:api.syncPortalUser,lockPortalIdentity:async(client,id)=>client.query('SELECT pg_try_advisory_xact_lock(84726,hashtext($1)) AS acquired',[id]),
       getUserByIdLocal:async id=>db.state.employees.find(e=>e.id===id),
     });
     await refresh({...db.state.employees[0],auth_source:'portal'});
     assert.strictEqual(db.state.heads.find(h=>h.employee_id===1).active,flag!==false);
     checkRoles(db);
   }
+
+  // Revocation must never use the active upsert or commit a transient active
+  // identity; deactivation and head removal commit in one transaction.
+  await api.syncPortalUser({...records[0],sub:'david',department_id:10,is_department_head:true});
+  const beforeRevocation=db.queries.length;
+  const revoke=vm.runInNewContext(refreshSource+';refreshPortalAuthorization',{
+    pool:db.pool,PORTAL_AUTH_CACHE_TTL_MS:60000,portalAuthorizationCache:new Map(),
+    PORTAL_DIRECTORY_URL:'https://portal.test/directory',PORTAL_DIRECTORY_API_KEY:'test',
+    fetchPortalAuthorization:async()=>({...records[0],exists:true,is_active:false,timeclock_access:false}),
+    syncPortalUser:async()=>{throw Error('Revoked accounts must never be upserted active');},
+    lockPortalIdentity:async(client,id)=>client.query('SELECT pg_try_advisory_xact_lock(84726,hashtext($1)) AS acquired',[id]),
+    getUserByIdLocal:async id=>db.state.employees.find(e=>e.id===id),
+  });
+  await revoke({...db.state.employees[0],auth_source:'portal'});
+  assert.equal(db.state.employees[0].active,false);
+  assert.equal(db.state.heads.find(h=>h.employee_id===1).active,false);
+  assert.equal(db.queries.slice(beforeRevocation).filter(q=>q==='COMMIT').length,1);
+  await api.syncPortalUser({...records[0],sub:'david',department_id:10,is_department_head:true});
 
   // Charles is created through the actual directory path, never a manual link.
   const charles={portal_user_id:'charles-fixture',first_name:'Charles',last_name:'Reel',
@@ -182,8 +204,8 @@ function checkRoles(db){
   assert.strictEqual(db.state.heads.filter(h=>h.department_id===21&&h.active).length,1);
   assert(!db.state.heads.some(h=>h.employee_id===employee.id&&h.active));
 
-  // A relationship failure must roll back the whole batch, including employee
-  // updates, new users, earlier links and cap-history writes, then release.
+  // A relationship failure rolls back its employee transaction and stops
+  // before missing-account deactivation; the first fixture is made to fail.
   const snapshot=structuredClone(db.state);
   const releasesBeforeFailure=db.releases;
   db.failHead=true;

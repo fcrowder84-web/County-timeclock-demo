@@ -36,6 +36,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
     try {
       await client.query('BEGIN');
       await lockEmployeeMutation(client,target.employee_id);
+        if(!await canAccessEmployee(req.user,target.employee_id,['approve_punch_correction'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
       const lockedResult = await client.query(`SELECT * FROM time_change_requests WHERE id=$1 FOR UPDATE`, [requestId]);
       const request = lockedResult.rows[0] || null;
       if (!request) {

@@ -76,31 +76,38 @@ async function refreshPortalAuthorization(user) {
     return user;
   }
 
+  const observedAt=new Date().toISOString();
   const current = await fetchPortalAuthorization({
     directoryUrl: PORTAL_DIRECTORY_URL,
     apiKey: PORTAL_DIRECTORY_API_KEY,
     portalUserId: user.portal_user_id,
   });
 
-  if (!current.exists) {
-    await pool.query(
-      `UPDATE employees
-          SET portal_permissions='[]'::jsonb,
-              role='employee',
-              app_admin_scope='own',
-              active=FALSE,
-              is_active=FALSE,
-              access_removed_at=COALESCE(access_removed_at,NOW()),
-              directory_sync_state='removed',
-              last_portal_sync_at=NOW()
-        WHERE id=$1`,
-      [user.id],
-    );
+  if (!current.exists || current.is_active !== true || current.timeclock_access !== true) {
+    // Deactivation and organizational authority removal are one transaction;
+    // an inactive account is never promoted by an intermediate upsert.
+    const client=await pool.connect();
+    try{
+      await client.query('BEGIN');
+      await client.query("SET LOCAL lock_timeout='500ms'");
+      await client.query("SET LOCAL statement_timeout='5s'");
+      await lockPortalIdentity(client,cacheKey);
+      const locked=(await client.query('SELECT id,last_portal_sync_at FROM employees WHERE id=$1 FOR NO KEY UPDATE',[user.id])).rows[0];
+      if(locked?.last_portal_sync_at && new Date(locked.last_portal_sync_at)>new Date(observedAt))throw Object.assign(new Error('Newer authorization available; retry'),{statusCode:503});
+      await client.query(`UPDATE employees SET portal_permissions='[]'::jsonb,role='employee',app_admin_scope='own',
+        active=FALSE,is_active=FALSE,access_removed_at=COALESCE(access_removed_at,NOW()),
+        directory_sync_state='removed',last_portal_sync_at=$2::timestamptz WHERE id=$1`,[user.id,observedAt]);
+      await client.query('UPDATE department_heads SET active=FALSE WHERE employee_id=$1 AND active=TRUE',[user.id]);
+      await client.query('COMMIT');
+    }catch(err){await client.query('ROLLBACK').catch(()=>{});throw err;}
+    finally{client.release();}
+    portalAuthorizationCache.delete(cacheKey);
     return getUserByIdLocal(user.id);
   }
 
   const synced = await syncPortalUser({
     sub: current.portal_user_id,
+    observedAt,
     employee_number: current.employee_number,
     email: current.email,
     first_name: current.first_name,
@@ -117,22 +124,6 @@ async function refreshPortalAuthorization(user) {
     ...(Object.prototype.hasOwnProperty.call(current,'weekly_hours_cap_changed_at') ? {weekly_hours_cap_changed_at:current.weekly_hours_cap_changed_at} : {}),
     ...(Object.prototype.hasOwnProperty.call(current,'weekly_hours_cap_previous') ? {weekly_hours_cap_previous:current.weekly_hours_cap_previous} : {}),
   });
-
-  if (!current.is_active || !current.timeclock_access) {
-    await pool.query(
-      `UPDATE employees
-          SET portal_permissions='[]'::jsonb,
-              role='employee',
-              app_admin_scope='own',
-              active=FALSE,
-              is_active=FALSE,
-              access_removed_at=COALESCE(access_removed_at,NOW()),
-              directory_sync_state='removed',
-              last_portal_sync_at=NOW()
-        WHERE id=$1`,
-      [synced.user.id],
-    );
-  }
 
   const refreshedUser = await getUserByIdLocal(synced.user.id);
   portalAuthorizationCache.set(cacheKey, Date.now());
@@ -225,7 +216,18 @@ async function canManageTeamStructure(user,departmentId=null){
 }
 // Supervisor/dept-head scope is explicit. Permission grants no longer create
 // hidden structural assignments as a side effect of portal synchronization.
-async function canAccessEmployee(user,employeeId,actionPermissions=[],db=pool){
+async function canAccessEmployee(user,employeeId,actionPermissions=[],db=pool,{lockActor=false}={}){
+  if(lockActor){
+    const row=await db.query(`SELECT e.*,EXISTS(SELECT 1 FROM department_heads dh WHERE dh.employee_id=e.id AND dh.department_id=e.department_id AND dh.active) AS is_department_head
+      FROM employees e WHERE e.id=$1 FOR SHARE OF e NOWAIT`,[user.id]).catch(err=>{
+      if(err.code==='55P03')throw Object.assign(new Error('Your authorization changed concurrently; refresh and retry'),{statusCode:403});
+      throw err;
+    });
+    const actor=row.rows[0];
+    if(!actor||actor.active!==true||actor.is_active===false)return false;
+    const auth=currentAuthorizationForUser(actor,user.permissions,user.app_admin_scope);
+    user={...user,...actor,permissions:auth.permissions,app_admin_scope:auth.appAdminScope};
+  }
   const role=String(user?.role||'employee').toLowerCase();
   const requested=Array.isArray(actionPermissions)?actionPermissions.filter(Boolean):[];
   const isSelf=Number(user.id)===Number(employeeId);
@@ -296,7 +298,16 @@ function resolveApplicationRole(explicitRole,permissions){
   return deriveLegacyRole(normalizedPermissions);
 }
 
+async function lockPortalIdentity(client,id){
+  const result=await client.query('SELECT pg_try_advisory_xact_lock(84726,hashtext($1)) AS acquired',[String(id)]);
+  if(!result.rows[0]?.acquired)throw Object.assign(new Error('Employee authorization is synchronizing; please retry shortly'),{statusCode:503});
+}
+function assertFreshPortalObservation(row,observedAt){
+  if(row?.last_portal_sync_at && new Date(row.last_portal_sync_at)>new Date(observedAt))
+    throw Object.assign(new Error('Newer employee authorization exists; retry'),{statusCode:503});
+}
 async function syncPortalUser(payload){
+  const observedAt=payload.observedAt||new Date().toISOString();
   if(!payload.sub||!payload.first_name||!payload.last_name) throw new Error("Employee Portal token is missing required employee identity details");
   const permissions=normalizePermissions(payload.permissions||[]);
   const departmentName=payload.department_name||"Unassigned";
@@ -311,8 +322,7 @@ async function syncPortalUser(payload){
     await client.query('BEGIN');
     await client.query("SET LOCAL lock_timeout='500ms'");
     await client.query("SET LOCAL statement_timeout='5s'");
-    const directoryLock=await client.query('SELECT pg_try_advisory_xact_lock(84725,1) AS acquired');
-    if(!directoryLock.rows[0]?.acquired)throw Object.assign(new Error('Employee directory is synchronizing; please retry shortly'),{statusCode:503});
+    await lockPortalIdentity(client,payload.sub);
     let departmentId=null;
     if(payload.department_id){
       const byPortalId=await client.query(`SELECT id FROM departments WHERE portal_department_id=$1 LIMIT 1`,[payload.department_id]);
@@ -322,18 +332,19 @@ async function syncPortalUser(payload){
       const departmentResult=await client.query(`INSERT INTO departments(name,active,portal_department_id) VALUES($1,TRUE,$2) ON CONFLICT (name) DO UPDATE SET active=TRUE, portal_department_id=COALESCE(departments.portal_department_id,EXCLUDED.portal_department_id) RETURNING id`,[departmentName,payload.department_id||null]);
       departmentId=departmentResult.rows[0].id;
     }
-    let existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[payload.sub]);
+    let existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[payload.sub]);
     if(!existing.rows.length&&payload.employee_number){
-      existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(payload.employee_number)]);
+      existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(payload.employee_number)]);
     }
     let user;
     if(existing.rows.length){
+      assertFreshPortalObservation(existing.rows[0],observedAt);
       const capFresh=capPresent&&portalCapSnapshotIsFresh(payload.weekly_hours_cap_changed_at??null,existing.rows[0].portal_weekly_hours_cap_changed_at);
-      const result=await client.query(`UPDATE employees SET portal_user_id=$1,employee_number=COALESCE($2,employee_number),first_name=$3,last_name=$4,email=$5,department=$6,department_id=$7,portal_department_id=$8,role=$9,active=TRUE,is_active=TRUE,must_change_pin=FALSE,portal_permissions=$10::jsonb,app_admin_scope=$11,weekly_hours_cap=CASE WHEN $12::boolean THEN $13::numeric ELSE weekly_hours_cap END,auth_source='portal',last_portal_sync_at=NOW(),portal_weekly_hours_cap_changed_at=CASE WHEN $15::boolean THEN $16::timestamptz ELSE portal_weekly_hours_cap_changed_at END WHERE id=$14 RETURNING *`,[payload.sub,payload.employee_number?String(payload.employee_number):null,payload.first_name,payload.last_name,payload.email||null,departmentName,departmentId,payload.department_id||null,role,JSON.stringify(permissions),appAdminScope,capFresh,capFresh?payload.weekly_hours_cap:null,existing.rows[0].id,capFresh&&payload.weekly_hours_cap_changed_at!=null,payload.weekly_hours_cap_changed_at??null]);
+      const result=await client.query(`UPDATE employees SET portal_user_id=$1,employee_number=COALESCE($2,employee_number),first_name=$3,last_name=$4,email=$5,department=$6,department_id=$7,portal_department_id=$8,role=$9,active=TRUE,is_active=TRUE,must_change_pin=FALSE,portal_permissions=$10::jsonb,app_admin_scope=$11,weekly_hours_cap=CASE WHEN $12::boolean THEN $13::numeric ELSE weekly_hours_cap END,auth_source='portal',last_portal_sync_at=$17::timestamptz,access_removed_at=NULL,directory_sync_state='active',portal_weekly_hours_cap_changed_at=CASE WHEN $15::boolean THEN $16::timestamptz ELSE portal_weekly_hours_cap_changed_at END WHERE id=$14 RETURNING *`,[payload.sub,payload.employee_number?String(payload.employee_number):null,payload.first_name,payload.last_name,payload.email||null,departmentName,departmentId,payload.department_id||null,role,JSON.stringify(permissions),appAdminScope,capFresh,capFresh?payload.weekly_hours_cap:null,existing.rows[0].id,capFresh&&payload.weekly_hours_cap_changed_at!=null,payload.weekly_hours_cap_changed_at??null,observedAt]);
       user=result.rows[0];
       if(capFresh) await recordWeeklyCapChange(client,{employeeId:user.id,previousCap:existing.rows[0].weekly_hours_cap,weeklyHoursCap:payload.weekly_hours_cap,source:'portal-auth-sync',targetPeriod:payload.weekly_hours_cap_target_period||'auto',changedAt:payload.weekly_hours_cap_changed_at||null});
     }else{
-      const result=await client.query(`INSERT INTO employees(portal_user_id,employee_number,first_name,last_name,email,role,is_active,pin,department,active,department_id,must_change_pin,portal_department_id,portal_permissions,app_admin_scope,weekly_hours_cap,auth_source,last_portal_sync_at,portal_weekly_hours_cap_changed_at) VALUES($1,$2,$3,$4,$5,$6,TRUE,NULL,$7,TRUE,$8,FALSE,$9,$10::jsonb,$11,$12,'portal',NOW(),$13::timestamptz) RETURNING *`,[payload.sub,payload.employee_number?String(payload.employee_number):null,payload.first_name,payload.last_name,payload.email||null,role,departmentName,departmentId,payload.department_id||null,JSON.stringify(permissions),appAdminScope,payload.weekly_hours_cap??null,payload.weekly_hours_cap_changed_at??null]);
+      const result=await client.query(`INSERT INTO employees(portal_user_id,employee_number,first_name,last_name,email,role,is_active,pin,department,active,department_id,must_change_pin,portal_department_id,portal_permissions,app_admin_scope,weekly_hours_cap,auth_source,last_portal_sync_at,portal_weekly_hours_cap_changed_at) VALUES($1,$2,$3,$4,$5,$6,TRUE,NULL,$7,TRUE,$8,FALSE,$9,$10::jsonb,$11,$12,'portal',$14::timestamptz,$13::timestamptz) RETURNING *`,[payload.sub,payload.employee_number?String(payload.employee_number):null,payload.first_name,payload.last_name,payload.email||null,role,departmentName,departmentId,payload.department_id||null,JSON.stringify(permissions),appAdminScope,payload.weekly_hours_cap??null,payload.weekly_hours_cap_changed_at??null,observedAt]);
       user=result.rows[0];
       if(payload.weekly_hours_cap_changed_at && payload.weekly_hours_cap_target_period==='next'){
         await recordWeeklyCapChange(client,{employeeId:user.id,previousCap:null,weeklyHoursCap:payload.weekly_hours_cap_previous??null,source:'portal-auth-create-prior',targetPeriod:'current',changedAt:payload.weekly_hours_cap_changed_at,force:true});
@@ -351,7 +362,7 @@ async function syncPortalUser(payload){
   }finally{client.release();}
 }
 const PORTAL_DIRECTORY_URL=process.env.PORTAL_DIRECTORY_URL||"";const PORTAL_DIRECTORY_API_KEY=process.env.PORTAL_DIRECTORY_API_KEY||"";const PORTAL_SYNC_INTERVAL_MINUTES=Math.max(1,Number(process.env.PORTAL_SYNC_INTERVAL_MINUTES||5));let portalSyncRunning=false;let lastPortalSync=null;
-async function upsertDirectoryEmployee(client,item){
+async function upsertDirectoryEmployee(client,item,observedAt){
   const departmentName=item.department_name||"Unassigned";
   let departmentId=null;
   if(item.portal_department_id){
@@ -366,21 +377,22 @@ async function upsertDirectoryEmployee(client,item){
   const appAdminScope=permissions.includes('app_admin')&&item.app_admin_scope==='all'?'all':'own';
   const role=resolveApplicationRole(item.timeclock_role,permissions);
   const capPresent=Object.prototype.hasOwnProperty.call(item,'weekly_hours_cap');
-  let existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[item.portal_user_id]);
+  let existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[item.portal_user_id]);
   if(!existing.rows.length&&item.employee_number){
-    existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(item.employee_number)]);
+    existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(item.employee_number)]);
   }
   if(existing.rows.length){
+    if(existing.rows[0].last_portal_sync_at && new Date(existing.rows[0].last_portal_sync_at)>new Date(observedAt))return {id:existing.rows[0].id,activated:false};
     const wasActive=existing.rows[0].active===true;
     const capFresh=capPresent&&portalCapSnapshotIsFresh(item.weekly_hours_cap_changed_at??null,existing.rows[0].portal_weekly_hours_cap_changed_at);
-    const updated=await client.query(`UPDATE employees SET portal_user_id=$1,employee_number=COALESCE($2,employee_number),first_name=$3,last_name=$4,email=$5,department=$6,department_id=$7,portal_department_id=$8,role=$9,active=TRUE,is_active=TRUE,must_change_pin=FALSE,portal_permissions=$10::jsonb,app_admin_scope=$11,weekly_hours_cap=CASE WHEN $12::boolean THEN $13::numeric ELSE weekly_hours_cap END,auth_source='portal',last_portal_sync_at=NOW(),access_removed_at=NULL,directory_sync_state='active',portal_weekly_hours_cap_changed_at=CASE WHEN $15::boolean THEN $16::timestamptz ELSE portal_weekly_hours_cap_changed_at END WHERE id=$14 RETURNING id`,[item.portal_user_id,item.employee_number?String(item.employee_number):null,item.first_name,item.last_name,item.email||null,departmentName,departmentId,item.portal_department_id||null,role,JSON.stringify(permissions),appAdminScope,capFresh,capFresh?item.weekly_hours_cap:null,existing.rows[0].id,capFresh&&item.weekly_hours_cap_changed_at!=null,item.weekly_hours_cap_changed_at??null]);
+    const updated=await client.query(`UPDATE employees SET portal_user_id=$1,employee_number=COALESCE($2,employee_number),first_name=$3,last_name=$4,email=$5,department=$6,department_id=$7,portal_department_id=$8,role=$9,active=TRUE,is_active=TRUE,must_change_pin=FALSE,portal_permissions=$10::jsonb,app_admin_scope=$11,weekly_hours_cap=CASE WHEN $12::boolean THEN $13::numeric ELSE weekly_hours_cap END,auth_source='portal',last_portal_sync_at=$17::timestamptz,access_removed_at=NULL,directory_sync_state='active',portal_weekly_hours_cap_changed_at=CASE WHEN $15::boolean THEN $16::timestamptz ELSE portal_weekly_hours_cap_changed_at END WHERE id=$14 RETURNING id`,[item.portal_user_id,item.employee_number?String(item.employee_number):null,item.first_name,item.last_name,item.email||null,departmentName,departmentId,item.portal_department_id||null,role,JSON.stringify(permissions),appAdminScope,capFresh,capFresh?item.weekly_hours_cap:null,existing.rows[0].id,capFresh&&item.weekly_hours_cap_changed_at!=null,item.weekly_hours_cap_changed_at??null,observedAt]);
     if(capFresh) await recordWeeklyCapChange(client,{employeeId:updated.rows[0].id,previousCap:existing.rows[0].weekly_hours_cap,weeklyHoursCap:item.weekly_hours_cap,source:'portal-directory-sync',targetPeriod:item.weekly_hours_cap_target_period||'auto',changedAt:item.weekly_hours_cap_changed_at||null});
     if(Object.prototype.hasOwnProperty.call(item,'is_department_head')){
       await syncOrganizationalDepartmentHead(client,updated.rows[0].id,departmentId,item.is_department_head);
     }
     return {id:updated.rows[0].id,activated:!wasActive};
   }
-  const inserted=await client.query(`INSERT INTO employees(portal_user_id,employee_number,first_name,last_name,email,role,is_active,pin,department,active,department_id,must_change_pin,portal_department_id,portal_permissions,app_admin_scope,weekly_hours_cap,auth_source,last_portal_sync_at,access_removed_at,directory_sync_state,portal_weekly_hours_cap_changed_at) VALUES($1,$2,$3,$4,$5,$6,TRUE,NULL,$7,TRUE,$8,FALSE,$9,$10::jsonb,$11,$12,'portal',NOW(),NULL,'active',$13::timestamptz) RETURNING id`,[item.portal_user_id,item.employee_number?String(item.employee_number):null,item.first_name,item.last_name,item.email||null,role,departmentName,departmentId,item.portal_department_id||null,JSON.stringify(permissions),appAdminScope,item.weekly_hours_cap??null,item.weekly_hours_cap_changed_at??null]);
+  const inserted=await client.query(`INSERT INTO employees(portal_user_id,employee_number,first_name,last_name,email,role,is_active,pin,department,active,department_id,must_change_pin,portal_department_id,portal_permissions,app_admin_scope,weekly_hours_cap,auth_source,last_portal_sync_at,access_removed_at,directory_sync_state,portal_weekly_hours_cap_changed_at) VALUES($1,$2,$3,$4,$5,$6,TRUE,NULL,$7,TRUE,$8,FALSE,$9,$10::jsonb,$11,$12,'portal',$14::timestamptz,NULL,'active',$13::timestamptz) RETURNING id`,[item.portal_user_id,item.employee_number?String(item.employee_number):null,item.first_name,item.last_name,item.email||null,role,departmentName,departmentId,item.portal_department_id||null,JSON.stringify(permissions),appAdminScope,item.weekly_hours_cap??null,item.weekly_hours_cap_changed_at??null,observedAt]);
   if(item.weekly_hours_cap_changed_at && item.weekly_hours_cap_target_period==='next'){
     await recordWeeklyCapChange(client,{employeeId:inserted.rows[0].id,previousCap:null,weeklyHoursCap:item.weekly_hours_cap_previous??null,source:'portal-directory-create-prior',targetPeriod:'current',changedAt:item.weekly_hours_cap_changed_at,force:true});
   }
@@ -390,20 +402,86 @@ async function upsertDirectoryEmployee(client,item){
   }
   return {id:inserted.rows[0].id,activated:true};
 }
-async function syncPortalDirectory(trigger="scheduled"){if(portalSyncRunning)return{skipped:true,reason:"sync already running",lastPortalSync};if(!PORTAL_DIRECTORY_URL||!PORTAL_DIRECTORY_API_KEY)throw new Error("Portal directory sync is not configured");portalSyncRunning=true;let logId=null;let client=null;try{const log=await pool.query(`INSERT INTO portal_directory_sync_log(status) VALUES('running') RETURNING id`);logId=log.rows[0].id;const response=await fetch(PORTAL_DIRECTORY_URL,{headers:{"x-internal-api-key":PORTAL_DIRECTORY_API_KEY,accept:"application/json"},signal:AbortSignal.timeout(15000)});if(!response.ok)throw new Error(`Portal directory returned HTTP ${response.status}`);const body=await response.json();if(!body||!Array.isArray(body.employees))throw new Error("Portal directory response is missing the employees array; refusing destructive sync");const employees=body.employees;const ids=new Set();for(const item of employees){if(!item||!item.portal_user_id||!item.first_name||!item.last_name)throw new Error("Portal directory contains an incomplete employee record; refusing destructive sync");const id=String(item.portal_user_id);if(ids.has(id))throw new Error(`Portal directory contains duplicate portal_user_id ${id}`);ids.add(id);}client=await pool.connect();await client.query('BEGIN');await client.query("SET LOCAL lock_timeout='500ms'");
+// Bound each transaction to one employee. Earlier successful authoritative
+// updates may commit; if any upsert fails, never infer missing-account removals
+// from that partially applied directory. All removals recheck their identity
+// and freshness under the same per-user mutex used by interactive auth.
+async function withPortalEmployeeTransaction(portalId,action){
+  const client=await pool.connect();
+  try{
+    await client.query('BEGIN');
+    await client.query("SET LOCAL lock_timeout='500ms'");
     await client.query("SET LOCAL statement_timeout='5s'");
-    const directoryLock=await client.query('SELECT pg_try_advisory_xact_lock(84725,1) AS acquired');
-    if(!directoryLock.rows[0]?.acquired)throw Object.assign(new Error('Employee directory is synchronizing; please retry shortly'),{statusCode:503});const current=await client.query(`SELECT COUNT(*)::int AS count FROM employees WHERE auth_source='portal' AND active=TRUE`);const currentActive=Number(current.rows[0]?.count||0);if(currentActive>0&&employees.length===0)throw new Error("Portal directory returned zero employees while active Portal users exist; refusing mass deactivation");if(currentActive>=5&&employees.length<Math.ceil(currentActive*0.5))throw new Error(`Portal directory shrank from ${currentActive} active users to ${employees.length}; refusing automatic deactivation below 50% safety threshold`);await client.query(`SELECT id FROM employees WHERE (auth_source='portal' AND active=TRUE)
- OR portal_user_id::text=ANY($1::text[]) OR (portal_user_id IS NULL AND employee_number=ANY($2::text[]))
- ORDER BY id FOR NO KEY UPDATE NOWAIT`,[Array.from(ids),employees.filter(i=>i.employee_number).map(i=>String(i.employee_number))]);let activated=0;const deadline=Date.now()+5000;for(const item of employees){if(Date.now()>deadline)throw new Error('Directory synchronization time budget exceeded; will retry');const result=await upsertDirectoryEmployee(client,item);if(result.activated)activated+=1;}const removed=await client.query(`UPDATE employees SET active=FALSE,is_active=FALSE,portal_permissions='[]'::jsonb,access_removed_at=COALESCE(access_removed_at,NOW()),directory_sync_state='removed',last_portal_sync_at=NOW() WHERE auth_source='portal' AND active=TRUE AND NOT (portal_user_id::text = ANY($1::text[])) RETURNING id`,[Array.from(ids)]);if(removed.rows.length)await client.query('UPDATE department_heads SET active=FALSE WHERE active=TRUE AND employee_id=ANY($1::int[])',[removed.rows.map(row=>row.id)]);await client.query('COMMIT');client.release();client=null;const deactivated=removed.rowCount;lastPortalSync={at:new Date().toISOString(),trigger,received:employees.length,activated,deactivated,ok:true};await pool.query(`UPDATE portal_directory_sync_log SET completed_at=NOW(),status='success',received_count=$1,activated_count=$2,deactivated_count=$3 WHERE id=$4`,[employees.length,activated,deactivated,logId]);return lastPortalSync;}catch(err){if(client){await client.query('ROLLBACK').catch(()=>{});client.release();client=null;}lastPortalSync={at:new Date().toISOString(),trigger,ok:false,error:err.message};if(logId!=null)await pool.query(`UPDATE portal_directory_sync_log SET completed_at=NOW(),status='failed',error_message=$1 WHERE id=$2`,[err.message,logId]).catch(logErr=>console.error('Portal directory failure log error:',logErr.message));throw err;}finally{portalSyncRunning=false;}}
+    await lockPortalIdentity(client,portalId);
+    const result=await action(client);
+    await client.query('COMMIT');
+    return result;
+  }catch(err){await client.query('ROLLBACK').catch(()=>{});throw err;}
+  finally{client.release();}
+}
+async function syncPortalDirectory(trigger="scheduled"){
+  if(portalSyncRunning)return {skipped:true,reason:"sync already running",lastPortalSync};
+  if(!PORTAL_DIRECTORY_URL||!PORTAL_DIRECTORY_API_KEY)throw new Error("Portal directory sync is not configured");
+  portalSyncRunning=true;
+  let logId=null,activated=0,deactivated=0;
+  try{
+    const log=await pool.query("INSERT INTO portal_directory_sync_log(status) VALUES('running') RETURNING id");
+    logId=log.rows[0].id;
+    const observedAt=new Date().toISOString();
+    const response=await fetch(PORTAL_DIRECTORY_URL,{headers:{"x-internal-api-key":PORTAL_DIRECTORY_API_KEY,accept:"application/json"},signal:AbortSignal.timeout(15000)});
+    if(!response.ok)throw new Error(`Portal directory returned HTTP ${response.status}`);
+    const body=await response.json();
+    if(!body||!Array.isArray(body.employees))throw new Error("Portal directory response is missing the employees array; refusing destructive sync");
+    const employees=body.employees,ids=new Set();
+    for(const item of employees){
+      if(!item||!item.portal_user_id||!item.first_name||!item.last_name)throw new Error("Portal directory contains an incomplete employee record; refusing destructive sync");
+      const id=String(item.portal_user_id);
+      if(ids.has(id))throw new Error(`Portal directory contains duplicate portal_user_id ${id}`);
+      ids.add(id);
+    }
+    const current=await pool.query("SELECT COUNT(*)::int AS count FROM employees WHERE auth_source='portal' AND active=TRUE");
+    const currentActive=Number(current.rows[0]?.count||0);
+    if(currentActive>0&&employees.length===0)throw new Error("Portal directory returned zero employees while active Portal users exist; refusing mass deactivation");
+    if(currentActive>=5&&employees.length<Math.ceil(currentActive*0.5))throw new Error(`Portal directory shrank from ${currentActive} active users to ${employees.length}; refusing automatic deactivation below 50% safety threshold`);
+    for(const item of employees){
+      const result=await withPortalEmployeeTransaction(item.portal_user_id,client=>upsertDirectoryEmployee(client,item,observedAt));
+      if(result.activated)activated++;
+    }
+    const missing=await pool.query(`SELECT id,portal_user_id::text FROM employees WHERE auth_source='portal' AND active=TRUE
+      AND NOT (portal_user_id::text=ANY($1::text[])) ORDER BY id`,[Array.from(ids)]);
+    for(const row of missing.rows){
+      deactivated+=await withPortalEmployeeTransaction(row.portal_user_id,async client=>{
+        await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[row.id]);
+        const removed=await client.query(`UPDATE employees SET active=FALSE,is_active=FALSE,portal_permissions='[]'::jsonb,
+          role='employee',app_admin_scope='own',access_removed_at=COALESCE(access_removed_at,NOW()),directory_sync_state='removed',last_portal_sync_at=$3::timestamptz
+          WHERE id=$1 AND portal_user_id::text=$2 AND auth_source='portal' AND active=TRUE
+          AND (last_portal_sync_at IS NULL OR last_portal_sync_at<=$3::timestamptz) RETURNING id`,[row.id,row.portal_user_id,observedAt]);
+        if(removed.rowCount)await client.query('UPDATE department_heads SET active=FALSE WHERE employee_id=$1 AND active=TRUE',[row.id]);
+        return removed.rowCount;
+      });
+    }
+    lastPortalSync={at:new Date().toISOString(),trigger,received:employees.length,activated,deactivated,ok:true};
+    await pool.query("UPDATE portal_directory_sync_log SET completed_at=NOW(),status='success',received_count=$1,activated_count=$2,deactivated_count=$3 WHERE id=$4",[employees.length,activated,deactivated,logId]);
+    return lastPortalSync;
+  }catch(err){
+    lastPortalSync={at:new Date().toISOString(),trigger,ok:false,activated,deactivated,error:err.message};
+    if(logId!=null)await pool.query("UPDATE portal_directory_sync_log SET completed_at=NOW(),status='failed',error_message=$1 WHERE id=$2",[err.message,logId]).catch(logErr=>console.error('Portal directory failure log error:',logErr.message));
+    throw err;
+  }finally{portalSyncRunning=false;}
+}
 app.post('/admin/sync-portal-directory',requireUser,requireAnyPermission('app_admin'),async(req,res)=>{try{res.json(await syncPortalDirectory('manual'));}catch(err){res.status(502).json({error:err.message,last_sync:lastPortalSync});}});
 app.get('/admin/portal-sync-status',requireUser,requireAnyPermission('app_admin'),async(req,res)=>{const recent=await pool.query(`SELECT * FROM portal_directory_sync_log ORDER BY id DESC LIMIT 10`);res.json({configured:!!PORTAL_DIRECTORY_URL&&!!PORTAL_DIRECTORY_API_KEY,running:portalSyncRunning,last_sync:lastPortalSync,recent:recent.rows});});
 setTimeout(()=>syncPortalDirectory('startup').catch(err=>console.error('Portal directory startup sync failed:',err.message)),10000);setInterval(()=>syncPortalDirectory('scheduled').catch(err=>console.error('Portal directory scheduled sync failed:',err.message)),PORTAL_SYNC_INTERVAL_MINUTES*60*1000);
-app.get("/healthz",async(_req,res)=>{try{await pool.query("SELECT 1");return res.json({ok:true,service:"county-timeclock"});}catch(err){console.error("Health check failed",err);return res.status(503).json({ok:false,service:"county-timeclock"});}});app.get("/",(req,res)=>res.send("County Timeclock API Running"));
+app.get("/healthz",async(_req,res)=>{try{const ready=await pool.query("SELECT public.recurring_schema_ready() AS ready");if(ready.rows[0]?.ready!==true)return res.status(503).json({ok:false,service:"county-timeclock",error:"Payroll schema is not ready"});return res.json({ok:true,service:"county-timeclock"});}catch(err){console.error("Health check failed",err);return res.status(503).json({ok:false,service:"county-timeclock"});}});app.get("/",(req,res)=>res.send("County Timeclock API Running"));
 app.use(createAuthRouter({requireUser,sessionStore,getBearerToken,verifyPortalToken,portalIssuer:PORTAL_ISSUER,portalAudience:PORTAL_AUDIENCE,syncPortalUser,getUserById,audit}));app.use(createQuickPunchRouter({requireUser,requireAnyPermission,pool,audit}));app.use(createLeaveRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,userHasAnyPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createLunchRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee}));app.use(createSettingsRouter({requireUser,requireAnyPermission,pool,audit}));app.use(createRecurringSchedulesRouter({requireUser,requireAnyPermission,pool,canAccessEmployee}));const timecardOverridesRouter=express.Router();installTimecardOverrides(timecardOverridesRouter,{requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringReviewCheck:recurringPayrollReviewDays});app.use(timecardOverridesRouter);app.use(createSupervisorRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,userHasPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createPayrollRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringConflictCheck:recurringPayrollReviewDays}));app.use(createTeamStructureRouter({requireUser,requireAnyPermission,pool,audit,canManageTeamStructure,userPermissionSet}));
 app.get("/pay-periods",requireUser,async(req,res)=>{try{const current=await getCurrentPayPeriod();const config=await getPayPeriodConfig();const periodDays=Number(config.period_days);const periods=[];for(let offset=-52;offset<=1;offset+=1){const start=shiftDate(current.pay_period_start,offset*periodDays);periods.push({pay_period_start:start,pay_period_end:shiftDate(start,periodDays-1),is_current:offset===0,is_future:offset>0});}res.json({current,periods:periods.reverse()});}catch(err){console.error(err);res.status(err.statusCode||500).json({error:err.message||"Pay period lookup failed"});}});app.use(createEmployeeRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringReviewCheck:recurringPayrollReviewDays}));
 app.post("/employee/change-pin",requireUser,async(req,res)=>{if(req.user.auth_source==="portal")return res.status(400).json({error:"Employee Portal users manage their password in Employee Portal"});const{new_pin}=req.body;if(!new_pin||new_pin.length<4)return res.status(400).json({error:"New PIN must be at least 4 digits"});try{await pool.query(`UPDATE employees SET pin=$1,must_change_pin=false WHERE id=$2`,[new_pin,req.user.id]);res.json({message:"PIN changed successfully"});}catch(err){console.error(err);res.status(500).send("Change PIN error");}});
 app.post("/supervisor/reset-pin",requireUser,requireAnyPermission("manage_employee_timeclock_settings"),async(req,res)=>{const{employee_id}=req.body;try{const targetResult=await pool.query(`SELECT auth_source FROM employees WHERE id=$1`,[employee_id]);if(!targetResult.rows.length)return res.status(404).json({error:"Employee not found"});if(targetResult.rows[0].auth_source==="portal")return res.status(400).json({error:"Employee Portal users do not use a TimeClock PIN"});const access=await canAccessEmployee(req.user,employee_id,["manage_employee_timeclock_settings"]);if(!access)return res.status(403).json({error:"Access denied"});await pool.query(`UPDATE employees SET pin='1111',must_change_pin=true WHERE id=$1`,[employee_id]);res.json({message:"PIN reset to 1111. Employee must change PIN at next login."});}catch(err){console.error(err);res.status(500).send("Reset PIN error");}});
-app.listen(3000,()=>{console.log("Server running on port 3000");startRecurringGeneration(pool);});
+app.listen(3000,async()=>{console.log("Server running on port 3000");
+  try{const ready=await pool.query("SELECT public.recurring_schema_ready() AS ready");
+    if(ready.rows[0]?.ready!==true)throw Error('Payroll schema is not ready');
+    startRecurringGeneration(pool);
+  }catch(err){console.error("Recurring generation not started:",err.message);}
+});
 
 

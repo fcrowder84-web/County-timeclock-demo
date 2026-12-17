@@ -121,6 +121,7 @@ $('acknowledgeDay').onclick=async()=>{
  $('acknowledgeDay').disabled=true;
  try{
   const facts=await api('/'+encodeURIComponent(id)+'/coverage?'+new URLSearchParams({work_date:day}));
+  if(facts.dst_uncertain)return status('Verify ambiguous punch timestamps before acknowledging coverage.',true);
   if(facts.live_generated)return status('Correct or void remaining generated punches before acknowledging this date.',true);
   const hours=n=>(Number(n)/60).toFixed(2);
   const warning=(facts.dst_uncertain?' Eastern daylight saving time is ambiguous; verify the actual payroll hours.':'')+(facts.employment_uncertain?' Employment transition/gap requires verification.':'');
@@ -138,6 +139,24 @@ $('loadReview').onclick=async()=>{
   $('reviewQueue').replaceChildren();
   for(const row of rows){const li=document.createElement('li');li.textContent=row.work_date+' · '+row.state+' · '+(reasonLabels[row.reason]||row.reason);$('reviewQueue').append(li);}
   if(!rows.length)$('reviewQueue').textContent='No unresolved generation dates.';
+ }catch(e){status(e.message,true);}
+};
+$('loadTimestamps').onclick=async()=>{
+ const id=$('employee').value;
+ try{
+  const rows=await api('/'+encodeURIComponent(id)+'/timestamps?'+new URLSearchParams({start:$('previewStart').value,end:$('previewEnd').value}));
+  if($('employee').value!==id)return;
+  $('timestampResults').replaceChildren();
+  for(const r of rows){const li=document.createElement('li');li.textContent='#'+r.id+' · '+r.clock_in_wall+' — '+(r.clock_out_wall||'open')+' · known instants: '+(r.resolved_in||'unresolved')+' / '+(r.resolved_out||'unresolved');$('timestampResults').append(li);}
+  if(!rows.length)$('timestampResults').textContent='No unresolved punch timestamps in this range.';
+ }catch(e){status(e.message,true);}
+};
+$('resolveTimestamp').onclick=async()=>{
+ const id=$('employee').value;
+ try{
+  if(!confirm('Save the verified actual instants for this punch? Only proceed with reliable evidence.'))return;
+  await api('/'+encodeURIComponent(id)+'/resolve-timestamp',{method:'POST',body:JSON.stringify({entry_id:Number($('timestampEntry').value),clock_in_instant:$('timestampIn').value,clock_out_instant:$('timestampOut').value,reason:$('timestampReason').value})});
+  status('Verified punch instants saved.');$('loadTimestamps').click();
  }catch(e){status(e.message,true);}
 };
 load().catch(e=>status(e.message,true));

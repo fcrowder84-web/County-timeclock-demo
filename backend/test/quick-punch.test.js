@@ -187,7 +187,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       const text = compact(sql);
       if (text.includes('FROM pay_period_approvals')) return { rows: [] };
       if (text.startsWith('SELECT id,clock_in,pending_clock_out')) return { rows: [{ id: 77, clock_in: '2026-08-19T12:00:00Z', pending_clock_out: '2026-08-19T17:00:00Z' }] };
-      if (text.startsWith('SELECT clock_in AT TIME ZONE ')) return { rows: [] };
+      if (text.startsWith('SELECT recurring_resolved_instant(clock_in,clock_in_instant)')) return { rows: [] };
       throw new Error(`unexpected stale query: ${text}`);
     },
     connect: async () => { throw new Error('connect not expected'); },
@@ -310,7 +310,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       if (text.includes('FROM pay_period_approvals')) return { rows: [] };
       if (text.startsWith('SELECT id,clock_in,pending_clock_out')) return { rows: [] };
       if (text.includes('AS remaining_seconds') && text.includes('AS cooldown_until')) return { rows: [] };
-      if (text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status)')) throw duplicateError;
+      if (text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status,clock_in_instant)')) throw duplicateError;
       throw new Error(`unexpected race query: ${text}`);
     },
     connect: async () => ({query:racePool.query,release(){}}),
@@ -437,7 +437,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
           }]};
         }
         if(text.startsWith('SELECT value FROM settings'))return {rows:[]};
-        if(text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status)')){
+        if(text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status,clock_in_instant)')){
           todayOpen={id:90,clock_in:'2026-10-18T00:01:00-04:00',pending_clock_out:null};
           return {rows:[{...todayOpen,employee_id:7,clock_out:null}]};
         }
@@ -473,7 +473,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     res=makeRes();
     await handlerFor(dayRouter,'post','/clock-in')(request,res);
     assert.strictEqual(res.statusCode,200);
-    const inserted=dayQueries.find(({text})=>text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status)'));
+    const inserted=dayQueries.find(({text})=>text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status,clock_in_instant)'));
     assert.match(inserted.text,/VALUES\(\$1,\$2::timestamptz AT TIME ZONE 'America\/New_York','open'\)/);
     assert.strictEqual(inserted.args[1].toISOString(),'2026-10-18T04:01:00.000Z');
     assert(dayQueries.some(({text,args})=>text.includes('FROM pay_period_approvals')

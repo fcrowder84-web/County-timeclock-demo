@@ -186,8 +186,8 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
            id,
            EXISTS (SELECT 1 FROM time_entry_audit tea WHERE tea.time_entry_id=time_entries.id) AS was_edited,
            EXISTS (SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=time_entries.id) AS system_generated,
-           clock_in AT TIME ZONE 'America/New_York' AS clock_in,
-           clock_out AT TIME ZONE 'America/New_York' AS clock_out,
+           recurring_resolved_instant(clock_in,clock_in_instant) AS clock_in,
+           recurring_resolved_instant(clock_out,clock_out_instant) AS clock_out,(recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL)) AS dst_unresolved,
            pending_clock_in,
            pending_clock_out,
            to_char(clock_in, 'YYYY-MM-DD') AS entry_date_iso,
@@ -198,9 +198,9 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
            CASE WHEN clock_out IS NULL THEN NULL ELSE to_char(clock_out, 'HH24:MI') END AS clock_out_24,
            CASE WHEN pending_clock_in IS NULL THEN NULL ELSE to_char(pending_clock_in, 'HH12:MI AM') END AS pending_clock_in_display,
            CASE WHEN pending_clock_out IS NULL THEN NULL ELSE to_char(pending_clock_out, 'HH12:MI AM') END AS pending_clock_out_display,
-           CASE WHEN clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM ((clock_out AT TIME ZONE 'America/New_York')-(clock_in AT TIME ZONE 'America/New_York'))) / 3600)::numeric, 2)
+           CASE WHEN clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM (recurring_resolved_instant(clock_out,clock_out_instant)-recurring_resolved_instant(clock_in,clock_in_instant))) / 3600)::numeric, 2)
                 WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date
-                  THEN ROUND((EXTRACT(EPOCH FROM (NOW()-(clock_in AT TIME ZONE 'America/New_York'))) / 3600)::numeric, 2)
+                  THEN ROUND((EXTRACT(EPOCH FROM (NOW()-recurring_resolved_instant(clock_in,clock_in_instant))) / 3600)::numeric, 2)
                 ELSE NULL END AS hours_worked
          FROM time_entries
         WHERE employee_id=$1
@@ -701,7 +701,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       const today=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
       if(workDate<today&&punches.length%2)return res.status(409).json({error:'Past dates must have complete in/out punch pairs before saving.'});
       const normalized=[];for(const v of punches){const t=String(v||'').trim();if(!t.startsWith(workDate+' ')||!validDate(t))return res.status(400).json({error:'Every punch must be a valid time on the selected date'});normalized.push(t);}
-      const client=await pool.connect();try{await client.query('BEGIN');await lockEmployeeMutation(client,employeeId);const ar=await approvalForTimestamp(client,employeeId,workDate+' 12:00:00',true),approval=ar.rows[0]||null,payrollOverride=hasPayrollOverride(req.user);
+      const client=await pool.connect();try{await client.query('BEGIN');await lockEmployeeMutation(client,employeeId);if(!await canDirectEditEmployee(client,req.user,employeeId))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});const ar=await approvalForTimestamp(client,employeeId,workDate+' 12:00:00',true),approval=ar.rows[0]||null,payrollOverride=hasPayrollOverride(req.user);
         if(payrollOverride&&approval?.payroll_finalized_at&&!userHasPermission(req.user,'reopen_timecard')){await client.query('ROLLBACK');return res.status(403).json({error:'Reopen permission is required for a finalized timecard.'});}
         if(!payrollOverride){const unlocked=!approval?.supervisor_approved_at&&!approval?.payroll_finalized_at&&(!approval||['open','returned_to_employee','employee_submitted'].includes(approval.status));if(!unlocked){await client.query('ROLLBACK');return res.status(409).json({error:'This timecard is locked for supervisor editing. Return it to the correct stage before changing punches.'});}}
         const affected=await requireReopenForFinalized({db:client,user:req.user,employeeId,timestamps:[workDate+' 12:00:00'],canAccessEmployee});
@@ -734,6 +734,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       try {
         await client.query('BEGIN');
         await lockEmployeeMutation(client,employeeId);
+        if(!await canDirectEditEmployee(client,req.user,employeeId))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
         const approvalResult = await approvalForTimestamp(client, employeeId, primaryTimestamp, true);
         const approval = approvalResult.rows[0] || null;
         if (payrollOverride && approval?.payroll_finalized_at && !userHasPermission(req.user,'reopen_timecard')) {

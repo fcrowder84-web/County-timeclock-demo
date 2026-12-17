@@ -106,7 +106,7 @@ async function finalizationState(db,employeeId,period,{lock=false,recurringConfl
 
   if(recurringConflictCheck && !approval?.payroll_finalized_at){
     const dates=await recurringConflictCheck(db,employeeId,period);
-    if(dates.length)blockers.push('Scheduled time needs review on '+dates.join(', ')+'. Resolve missing scheduled workdays or correct conflicting entries before finalization.');
+    if(dates.length)blockers.push('Scheduled coverage or punch timestamps need review on '+dates.join(', ')+'. Resolve missing scheduled workdays or correct conflicting entries before finalization.');
   }
 
   if(approval?.supervisor_approved_at){
@@ -126,7 +126,7 @@ async function assertRecurringOutputReady(db,employeeIds,period,check){
     if(dates.length)conflicts.push({employee_id:id,dates});
   }
   if(conflicts.length){
-    const error=new Error('Payroll output blocked: scheduled time is missing or conflicts with approved leave or manual punches. Resolve affected dates before printing or exporting.');
+    const error=new Error('Payroll output blocked: scheduled coverage or ambiguous punch timestamps need review. Resolve affected dates before printing or exporting.');
     error.statusCode=409;error.recurringConflicts=conflicts;throw error;
   }
 }
@@ -243,13 +243,14 @@ function createPayrollRouter({
              EXISTS(SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=te.id) AS system_generated,
              to_char(te.clock_in,'MM/DD/YYYY') AS work_date,
              to_char(te.clock_in,'YYYY-MM-DD') AS work_date_iso,
-             te.clock_in AT TIME ZONE 'America/New_York' AS clock_in_raw,
-             te.clock_out AT TIME ZONE 'America/New_York' AS clock_out_raw,
+             recurring_resolved_instant(te.clock_in,te.clock_in_instant) AS clock_in_raw,
+             recurring_resolved_instant(te.clock_out,te.clock_out_instant) AS clock_out_raw,
+             (te.id IS NOT NULL AND (recurring_resolved_instant(te.clock_in,te.clock_in_instant) IS NULL OR (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,te.clock_out_instant) IS NULL))) AS dst_unresolved,
              to_char(te.clock_in,'HH12:MI AM') AS clock_in,
              CASE WHEN te.clock_out IS NULL THEN '' ELSE to_char(te.clock_out,'HH12:MI AM') END AS clock_out,
-             CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM ((te.clock_out AT TIME ZONE 'America/New_York')-(te.clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
+             CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM (recurring_resolved_instant(te.clock_out,te.clock_out_instant)-recurring_resolved_instant(te.clock_in,te.clock_in_instant)))/3600)::numeric,2)
                   WHEN te.clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date
-                    THEN ROUND((EXTRACT(EPOCH FROM (NOW()-(te.clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
+                    THEN ROUND((EXTRACT(EPOCH FROM (NOW()-recurring_resolved_instant(te.clock_in,te.clock_in_instant)))/3600)::numeric,2)
                   ELSE NULL END AS hours_worked,
              COALESCE(lunch_setting.enabled,FALSE) AS forced_lunch_enabled,
              COALESCE(lunch_setting.minutes,0) AS forced_lunch_minutes,
@@ -354,7 +355,7 @@ function createPayrollRouter({
               clock_in:row.clock_in_raw,
               clock_out:row.clock_out_raw,
               work_date:row.work_date_iso,
-              hours_worked:row.hours_worked,
+              hours_worked:row.hours_worked,dst_unresolved:row.dst_unresolved,
             }));
           const employeeRow=rows.find(row=>Number(row.employee_id)===employeeId);
           summaries[employeeId]=summarizeTimecard({
@@ -417,13 +418,14 @@ function createPayrollRouter({
              EXISTS(SELECT 1 FROM recurring_generation_entries rge WHERE rge.time_entry_id=te.id) AS system_generated,
              to_char(te.clock_in,'MM/DD/YYYY') AS work_date,
              to_char(te.clock_in,'YYYY-MM-DD') AS work_date_iso,
-             te.clock_in AT TIME ZONE 'America/New_York' AS clock_in_raw,
-             te.clock_out AT TIME ZONE 'America/New_York' AS clock_out_raw,
+             recurring_resolved_instant(te.clock_in,te.clock_in_instant) AS clock_in_raw,
+             recurring_resolved_instant(te.clock_out,te.clock_out_instant) AS clock_out_raw,
+             (te.id IS NOT NULL AND (recurring_resolved_instant(te.clock_in,te.clock_in_instant) IS NULL OR (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,te.clock_out_instant) IS NULL))) AS dst_unresolved,
              to_char(te.clock_in,'HH12:MI AM') AS clock_in,
              CASE WHEN te.clock_out IS NULL THEN '' ELSE to_char(te.clock_out,'HH12:MI AM') END AS clock_out,
-             CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM ((te.clock_out AT TIME ZONE 'America/New_York')-(te.clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
+             CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM (recurring_resolved_instant(te.clock_out,te.clock_out_instant)-recurring_resolved_instant(te.clock_in,te.clock_in_instant)))/3600)::numeric,2)
                   WHEN te.clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date
-                    THEN ROUND((EXTRACT(EPOCH FROM (NOW()-(te.clock_in AT TIME ZONE 'America/New_York')))/3600)::numeric,2)
+                    THEN ROUND((EXTRACT(EPOCH FROM (NOW()-recurring_resolved_instant(te.clock_in,te.clock_in_instant)))/3600)::numeric,2)
                   ELSE NULL END AS hours_worked,
              COALESCE(lunch_setting.enabled,FALSE) AS forced_lunch_enabled,
              COALESCE(lunch_setting.minutes,0) AS forced_lunch_minutes,
@@ -524,7 +526,7 @@ function createPayrollRouter({
               clock_in:row.clock_in_raw,
               clock_out:row.clock_out_raw,
               work_date:row.work_date_iso,
-              hours_worked:row.hours_worked,
+              hours_worked:row.hours_worked,dst_unresolved:row.dst_unresolved,
             }));
           const employeeRow=rows.find(row=>Number(row.employee_id)===employeeId);
           summaries[employeeId]=summarizeTimecard({
@@ -574,7 +576,7 @@ function createPayrollRouter({
         client=await pool.connect();
         await client.query('BEGIN');
         await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
-        if(!(await canAccessEmployee(req.user,employeeId,['finalize_timecard'],client))){
+        if(!(await canAccessEmployee(req.user,employeeId,['finalize_timecard'],client,{lockActor:true}))){
           await client.query('ROLLBACK');
           return res.status(403).json({error:'Employee scope changed; refresh and retry'});
         }
@@ -671,7 +673,7 @@ function createPayrollRouter({
         );
 
         for(const employee of authorized){
-          if(!(await canAccessEmployee(req.user,employee.id,['finalize_pay_period'],client))){
+          if(!(await canAccessEmployee(req.user,employee.id,['finalize_pay_period'],client,{lockActor:true}))){
             await client.query('ROLLBACK');
             return res.status(403).json({error:'Employee scope changed; refresh and retry'});
           }

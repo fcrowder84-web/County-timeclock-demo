@@ -127,9 +127,9 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     }
   }
 
-  async function requireScopedCapability(user, employeeId, permissionKey, message='You cannot manage leave for this employee',db=pool) {
+  async function requireScopedCapability(user, employeeId, permissionKey, message='You cannot manage leave for this employee',db=pool,options={}) {
     requireCapability(user, permissionKey, message);
-    if (!(await canAccessEmployee(user, employeeId, [permissionKey],db))) {
+    if (!(await canAccessEmployee(user, employeeId, [permissionKey],db,options))) {
       const error = new Error(message);
       error.statusCode = 403;
       throw error;
@@ -279,6 +279,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
 
       await client.query('BEGIN');
       await lockEmployeeMutation(client,employeeId);
+      if(onBehalf)await requireScopedCapability(req.user,employeeId,'add_employee_leave',undefined,client,{lockActor:true});
       const invalidatedApprovalIds=await invalidateApprovalsForDates(
         client,req.user,employeeId,dates,
       );
@@ -441,7 +442,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         return res.status(409).json({error:'Only approved leave entries can be directly edited. Pending requests must be reviewed or voided.'});
       }
 
-      await requireScopedCapability(req.user,entry.employee_id,'add_employee_leave',undefined,client);
+      await requireScopedCapability(req.user,entry.employee_id,'add_employee_leave',undefined,client,{lockActor:true});
+      await requireScopedCapability(req.user,entry.employee_id,'void_employee_leave',undefined,client,{lockActor:true});
       requireCapability(req.user,'void_employee_leave','Void Employee Leave permission required');
 
       const reason=String(req.body?.reason||'').trim();
@@ -635,7 +637,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       const reviewingOwnLeave = Number(entry.employee_id) === Number(req.user.id);
       if (reviewingOwnLeave) {
         requireCapability(req.user, 'approve_own_leave', 'Approve Own Leave permission required');
-        if (!(await canAccessEmployee(req.user,entry.employee_id,['approve_leave'],client))) {
+        if (!(await canAccessEmployee(req.user,entry.employee_id,['approve_leave'],client,{lockActor:true}))) {
           const error=new Error('You cannot approve your own leave with the current role');
           error.statusCode=403;
           throw error;
@@ -717,7 +719,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         auditAction='withdraw_leave';
       }else{
         // Approved leave requires scoped management authority, including for its owner.
-        await requireScopedCapability(req.user,entry.employee_id,'void_employee_leave',undefined,client);
+        await requireScopedCapability(req.user,entry.employee_id,'void_employee_leave',undefined,client,{lockActor:true});
         archivedStatus='voided';
         auditAction='void_leave';
       }
@@ -787,6 +789,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
 
       // Serialize on-behalf signing with a normal clock-in for this employee.
       await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [employeeId]);
+      await requireScopedCapability(req.user,employeeId,'submit_employee_timecard',undefined,client,{lockActor:true});
 
       const approvalResult=await client.query(
         `SELECT *

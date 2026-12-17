@@ -66,6 +66,11 @@ async function main(){
     const appUrl=new URL(url);appUrl.username='timeclock_app';appUrl.password='recurring-test-only';
     // Deliberately misconfigure the client session; generation must establish county time.
     app=new Pool({connectionString:appUrl.toString(),options:'-c timezone=UTC'});
+    assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
+    await owner.query('ALTER TABLE recurring_generation_days ADD COLUMN readiness_drift integer');
+    assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
+    await owner.query('ALTER TABLE recurring_generation_days DROP COLUMN readiness_drift');
+    assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
     const first=await processDay(app,2,'2026-11-18',{enforceRecoveryWindow:false});
     assert.equal(first.state,'generated',JSON.stringify(first));
     const punches=await owner.query(`SELECT to_char(clock_in,'HH24:MI') AS ci,to_char(clock_out,'HH24:MI') AS co FROM time_entries WHERE employee_id=2 AND deleted_at IS NULL ORDER BY clock_in`);
@@ -315,6 +320,10 @@ async function main(){
     assert.deepEqual(await unresolvedRecurringDays(app,9,period),[]);
     await owner.query("UPDATE time_entries SET clock_out='2026-11-26 15:00' WHERE employee_id=9");
     assert.deepEqual(await unresolvedRecurringDays(app,9,period),['2026-11-26']);
+    await owner.query("UPDATE time_entries SET clock_out='2026-11-26 16:00' WHERE employee_id=9");
+    assert.deepEqual(await unresolvedRecurringDays(app,9,period),['2026-11-26'],'A-B-A must not resurrect the acknowledgement');
+    const [backToA]=await loadCoverageRows(app,[9],dayPeriod);
+    assert.notEqual(backToA.facts_token,facts.facts_token);
     // Ambiguous fall-back endpoint: the canonical shared payroll loader and
     // coverage agree on elapsed hours and the day requires review.
     await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(10,'Test','DST',10);
@@ -324,7 +333,7 @@ async function main(){
       INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(10,'2026-10-19',NULL,'synthetic-test') ON CONFLICT DO NOTHING;`);
     const [dst]=await loadCoverageRows(app,[10],past);
     assert.equal(dst.dst_uncertain,true);
-    assert.equal((await loadExtraHoursSummary(app,10,past)).summary.period.total_worked_hours,2.5);
+    assert.equal((await loadExtraHoursSummary(app,10,past)).summary.period.total_worked_hours,0);
     assert.deepEqual(await unresolvedRecurringDays(app,10,past),['2026-11-01']);
     // The output implementation must agree if inspected independently of its
     // recurring guard, and must block when the real guard is enabled.
@@ -333,11 +342,23 @@ async function main(){
       const inspect=createPayrollRouter({...scoped,recurringConflictCheck:recurringConflictDays});
       const inspected=makeRes();await route(inspect,'get',url)({user:{id:1}},inspected);
       assert.equal(inspected.statusCode,200,JSON.stringify(inspected.body));
-      assert.equal(inspected.body.timecard_summaries[10].period.total_worked_hours,2.5);
+      assert.equal(inspected.body.timecard_summaries[10].period.total_worked_hours,0);
       const guarded=createPayrollRouter({...scoped,recurringConflictCheck:recurringPayrollReviewDays});
       const denied=makeRes();await route(guarded,'get',url)({user:{id:1}},denied);
       assert.equal(denied.statusCode,409);assert.deepEqual(denied.body.recurring_conflicts,[{employee_id:10,dates:['2026-11-01']}]);
     }
+    // No recurring schedule is needed for an ambiguous legacy punch to hold
+    // payroll. Resolve against verified offsets, not a generic acknowledgement.
+    await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(13,'Test','Ordinary DST',10);
+      INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(13,'2026-11-01 01:30','2026-11-01 02:30','closed');
+      INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(13,'2026-10-19',NULL,'synthetic-test') ON CONFLICT DO NOTHING;`);
+    assert.deepEqual(await recurringPayrollReviewDays(app,13,past),['2026-11-01']);
+    const ordinaryId=(await owner.query('SELECT id FROM time_entries WHERE employee_id=13')).rows[0].id;
+    const verified=makeRes();
+    await route(scheduleRouter,'post','/admin/recurring-schedules/:employeeId/resolve-timestamp')({user:{id:1,app_admin_scope:'all'},params:{employeeId:'13'},body:{entry_id:ordinaryId,clock_in_instant:'2026-11-01T01:30:00-04:00',clock_out_instant:'2026-11-01T02:30:00-05:00',reason:'Verified against synthetic source record'}},verified);
+    assert.equal(verified.statusCode,200,JSON.stringify(verified.body));
+    assert.deepEqual(await recurringPayrollReviewDays(app,13,past),[]);
+    assert.equal((await loadExtraHoursSummary(app,13,past)).summary.period.total_worked_hours,2);
     // Cross-actor schedule saves need compatible key-share locks on actors.
     const future=(await owner.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date+21,'YYYY-MM-DD') AS day")).rows[0].day;
     const schedulePayload={state:'active',effective_date:future,days:[1,2,3,4,5],clock_in:'08:00',clock_out:'16:00',lunch_minutes:0};
@@ -409,17 +430,17 @@ async function main(){
     const portalId='00000000-0000-4000-8000-000000000008';
     try{
       await owner.query("UPDATE employees SET auth_source='portal',portal_user_id=$1 WHERE id=8",[portalId]);
-      await owner.query("GRANT INSERT,UPDATE ON portal_directory_sync_log TO timeclock_app");
+      await owner.query("GRANT INSERT,UPDATE ON portal_directory_sync_log,departments TO timeclock_app");
       const sync=vm.runInNewContext('const APPLICATION_ROLES='+syncSource+';({syncPortalUser,syncPortalDirectory})',{
         pool:syncOne,normalizePermissions,deriveLegacyRole,process:{env:{PORTAL_DIRECTORY_URL:'https://fixture.invalid',PORTAL_DIRECTORY_API_KEY:'fixture'}},
         fetch:async()=>({ok:true,json:async()=>({employees:[{portal_user_id:portalId,first_name:'Test',last_name:'Rehired'}]})}),AbortSignal,console
       });
       const holder=await owner.connect();
       try{
-        await holder.query('BEGIN');await holder.query('SELECT pg_advisory_xact_lock(84725,1)');
+        await holder.query('BEGIN');await holder.query('SELECT pg_advisory_xact_lock(84726,hashtext($1))',[portalId]);
         const started=Date.now();
         await assert.rejects(sync.syncPortalUser({sub:portalId,first_name:'Test',last_name:'Rehired'}),e=>e.statusCode===503);
-        assert(Date.now()-started<2000,'SSO must not wait on batch advisory lock');
+        assert(Date.now()-started<2000,'SSO must not wait on its own identity mutex');
         assert.equal((await syncOne.query('SELECT 1 AS ok')).rows[0].ok,1);
         await holder.query('ROLLBACK');await holder.query('BEGIN');
         await holder.query('SELECT id FROM employees WHERE id=8 FOR NO KEY UPDATE');
@@ -428,11 +449,14 @@ async function main(){
         assert(Date.now()-start<2500,'Directory prelock must fail fast');
         assert.equal((await syncOne.query('SELECT 1 AS ok')).rows[0].ok,1,'Pool slot released while target stays locked');
         // An unrelated clock-out uses the same one-slot pool while the
-        // directory target remains locked. No authentication network call is
-        // needed for this route-level lock/clock regression.
+        // directory target remains locked. This also checks the real auth
+        // refresh path for a different Portal identity before clocking out.
         if((await owner.query("SELECT localtime>time '00:10' AS yes")).rows[0].yes){
-          await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(12,'Test','Unrelated Clock',10);
+          const otherPortalId='00000000-0000-4000-8000-000000000012';
+          await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,auth_source,portal_user_id) VALUES(12,'Test','Unrelated Clock',10,'portal','${otherPortalId}');
             INSERT INTO time_entries(employee_id,clock_in,status) VALUES(12,(now() AT TIME ZONE 'America/New_York')-interval '10 minutes','open');`);
+          const refreshed=await sync.syncPortalUser({sub:otherPortalId,first_name:'Test',last_name:'Unrelated Clock',permissions:['access','clock_in_out']});
+          assert.equal(refreshed.user.id,12,'Another Portal identity must authenticate while target stays locked');
           const otherRouter=createQuickPunchRouter({pool:syncOne,requireUser:noop,requireAnyPermission:()=>noop,audit:async()=>{}});
           const otherOut=makeRes();
           await Promise.race([route(otherRouter,'post','/clock-out')({user:{id:12,first_name:'Test',permissions:['clock_in_out']},body:{location_status:'unavailable'},headers:{}},otherOut),
