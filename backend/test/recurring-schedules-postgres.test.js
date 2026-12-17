@@ -70,6 +70,9 @@ async function main(){
     assert.deepEqual((await call('','scoped')).data.employees.map(x=>x.id).sort(),[1,2]);
     assert.equal((await call('/3/history','scoped')).status,403);
     assert.equal((await call('/3/preview?start=2026-12-01&end=2026-12-01','scoped')).status,403);
+    const emptyQueue=await call('/2/review');
+    assert.equal(emptyQueue.status,200);
+    assert(emptyQueue.data.some(r=>r.reason==='missing_or_unverified_coverage'&&r.first_attempt_at===null),'Disabled generation must still surface recent missing coverage');
     const listed=await call();
     assert.equal(listed.status,200);
     const future=new Date(listed.data.today+'T00:00:00Z');future.setUTCDate(future.getUTCDate()+1);

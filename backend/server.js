@@ -209,24 +209,32 @@ async function isDepartmentHead(user,departmentId=null){
   return (role==='department_head'||user?.is_department_head===true)
     && (!departmentId||Number(user.department_id)===Number(departmentId));
 }
-async function isAssignedEmployee(user,employeeId,db=pool){const result=await db.query(`SELECT 1 FROM supervisor_employee_assignments sea WHERE sea.employee_id=$1 AND sea.supervisor_employee_id=$2 AND sea.active=TRUE LIMIT 1`,[employeeId,user.id]);return result.rows.length>0;}
+async function isAssignedEmployee(user,employeeId,db=pool,lock=false){const result=await db.query(`SELECT 1 FROM supervisor_employee_assignments sea WHERE sea.employee_id=$1 AND sea.supervisor_employee_id=$2 AND sea.active=TRUE LIMIT 1`+(lock?' FOR SHARE':''),[employeeId,user.id]);return result.rows.length>0;}
 async function canManageTeamStructure(user,departmentId=null){
   return canManageTeamStructureScope(user,departmentId);
 }
 // Supervisor/dept-head scope is explicit. Permission grants no longer create
 // hidden structural assignments as a side effect of portal synchronization.
-async function canAccessEmployee(user,employeeId,actionPermissions=[],db=pool,{lockActor=false}={}){
-  if(lockActor){
-    const row=await db.query(`SELECT e.*,EXISTS(SELECT 1 FROM department_heads dh WHERE dh.employee_id=e.id AND dh.department_id=e.department_id AND dh.active) AS is_department_head
-      FROM employees e WHERE e.id=$1 FOR SHARE OF e NOWAIT`,[user.id]).catch(err=>{
-      if(err.code==='55P03')throw Object.assign(new Error('Your authorization changed concurrently; refresh and retry'),{statusCode:403});
+async function lockedActor(db,user){
+  const row=await db.query(`SELECT e.*,EXISTS(SELECT 1 FROM department_heads dh WHERE dh.employee_id=e.id AND dh.department_id=e.department_id AND dh.active) AS is_department_head
+    FROM employees e WHERE e.id=$1 FOR SHARE OF e NOWAIT`,[user.id]).catch(err=>{
+    if(err.code==='55P03')throw Object.assign(new Error('Your authorization changed concurrently; refresh and retry'),{statusCode:403});
+    throw err;
+  });
+  const actor=row.rows[0];
+  if(!actor||actor.active!==true||actor.is_active===false)throw Object.assign(new Error('Employee access was removed'),{statusCode:403});
+  if(actor.is_department_head){
+    const head=await db.query('SELECT 1 FROM department_heads WHERE employee_id=$1 AND department_id=$2 AND active=TRUE FOR SHARE NOWAIT',[actor.id,actor.department_id]).catch(err=>{
+      if(err.code==='55P03')throw Object.assign(new Error('Department authority changed; refresh and retry'),{statusCode:403});
       throw err;
     });
-    const actor=row.rows[0];
-    if(!actor||actor.active!==true||actor.is_active===false)return false;
-    const auth=currentAuthorizationForUser(actor,user.permissions,user.app_admin_scope);
-    user={...user,...actor,permissions:auth.permissions,app_admin_scope:auth.appAdminScope};
+    actor.is_department_head=head.rows.length>0;
   }
+  const auth=currentAuthorizationForUser(actor,user.permissions,user.app_admin_scope);
+  return {...user,...actor,permissions:auth.permissions,app_admin_scope:auth.appAdminScope};
+}
+async function canAccessEmployee(user,employeeId,actionPermissions=[],db=pool,{lockActor=false}={}){
+  if(lockActor)user=await lockedActor(db,user);
   const role=String(user?.role||'employee').toLowerCase();
   const requested=Array.isArray(actionPermissions)?actionPermissions.filter(Boolean):[];
   const isSelf=Number(user.id)===Number(employeeId);
@@ -282,7 +290,7 @@ async function canAccessEmployee(user,employeeId,actionPermissions=[],db=pool,{l
   // Employee is always self-only. Supervisor is assigned-employees-only.
   if(role==='employee') return false;
   if(role==='supervisor'){
-    return !isSelf && await isAssignedEmployee(user,employeeId,db);
+    return !isSelf && await isAssignedEmployee(user,employeeId,db,lockActor);
   }
 
   return false;
@@ -321,18 +329,19 @@ async function syncPortalUser(payload,observedAt=new Date().toISOString()){
     await client.query("SET LOCAL lock_timeout='500ms'");
     await client.query("SET LOCAL statement_timeout='5s'");
     await lockPortalIdentity(client,payload.sub);
+    let existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[payload.sub]);
+    if(!existing.rows.length&&payload.employee_number){
+      existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(payload.employee_number)]);
+    }
     let departmentId=null;
     if(payload.department_id){
       const byPortalId=await client.query(`SELECT id FROM departments WHERE portal_department_id=$1 LIMIT 1`,[payload.department_id]);
       departmentId=byPortalId.rows[0]?.id||null;
     }
+    if(!departmentId&&!payload.department_id){const known=await client.query('SELECT id FROM departments WHERE name=$1 AND active=TRUE LIMIT 1',[departmentName]);departmentId=known.rows[0]?.id||null;}
     if(!departmentId){
       const departmentResult=await client.query(`INSERT INTO departments(name,active,portal_department_id) VALUES($1,TRUE,$2) ON CONFLICT (name) DO UPDATE SET active=TRUE, portal_department_id=COALESCE(departments.portal_department_id,EXCLUDED.portal_department_id) RETURNING id`,[departmentName,payload.department_id||null]);
       departmentId=departmentResult.rows[0].id;
-    }
-    let existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[payload.sub]);
-    if(!existing.rows.length&&payload.employee_number){
-      existing=await client.query(`SELECT id,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(payload.employee_number)]);
     }
     let user;
     if(existing.rows.length){
@@ -374,12 +383,17 @@ async function syncPortalLogin(payload){
 }
 const PORTAL_DIRECTORY_URL=process.env.PORTAL_DIRECTORY_URL||"";const PORTAL_DIRECTORY_API_KEY=process.env.PORTAL_DIRECTORY_API_KEY||"";const PORTAL_SYNC_INTERVAL_MINUTES=Math.max(1,Number(process.env.PORTAL_SYNC_INTERVAL_MINUTES||5));let portalSyncRunning=false;let lastPortalSync=null;
 async function upsertDirectoryEmployee(client,item,observedAt){
+  let existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[item.portal_user_id]);
+  if(!existing.rows.length&&item.employee_number){
+    existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(item.employee_number)]);
+  }
   const departmentName=item.department_name||"Unassigned";
   let departmentId=null;
   if(item.portal_department_id){
     const found=await client.query(`SELECT id FROM departments WHERE portal_department_id=$1 LIMIT 1`,[item.portal_department_id]);
     departmentId=found.rows[0]?.id||null;
   }
+  if(!departmentId&&!item.portal_department_id){const known=await client.query('SELECT id FROM departments WHERE name=$1 AND active=TRUE LIMIT 1',[departmentName]);departmentId=known.rows[0]?.id||null;}
   if(!departmentId){
     const department=await client.query(`INSERT INTO departments(name,active,portal_department_id) VALUES($1,TRUE,$2) ON CONFLICT(name) DO UPDATE SET active=TRUE, portal_department_id=COALESCE(departments.portal_department_id,EXCLUDED.portal_department_id) RETURNING id`,[departmentName,item.portal_department_id||null]);
     departmentId=department.rows[0].id;
@@ -388,10 +402,6 @@ async function upsertDirectoryEmployee(client,item,observedAt){
   const appAdminScope=permissions.includes('app_admin')&&item.app_admin_scope==='all'?'all':'own';
   const role=resolveApplicationRole(item.timeclock_role,permissions);
   const capPresent=Object.prototype.hasOwnProperty.call(item,'weekly_hours_cap');
-  let existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id=$1 LIMIT 1 FOR NO KEY UPDATE`,[item.portal_user_id]);
-  if(!existing.rows.length&&item.employee_number){
-    existing=await client.query(`SELECT id,active,weekly_hours_cap,portal_weekly_hours_cap_changed_at,last_portal_sync_at FROM employees WHERE portal_user_id IS NULL AND employee_number=$1 LIMIT 1 FOR NO KEY UPDATE`,[String(item.employee_number)]);
-  }
   if(existing.rows.length){
     if(existing.rows[0].last_portal_sync_at && new Date(existing.rows[0].last_portal_sync_at)>new Date(observedAt))return {id:existing.rows[0].id,activated:false};
     const wasActive=existing.rows[0].active===true;
@@ -484,8 +494,8 @@ app.post('/admin/sync-portal-directory',requireUser,requireAnyPermission('app_ad
 app.get('/admin/portal-sync-status',requireUser,requireAnyPermission('app_admin'),async(req,res)=>{const recent=await pool.query(`SELECT * FROM portal_directory_sync_log ORDER BY id DESC LIMIT 10`);res.json({configured:!!PORTAL_DIRECTORY_URL&&!!PORTAL_DIRECTORY_API_KEY,running:portalSyncRunning,last_sync:lastPortalSync,recent:recent.rows});});
 setTimeout(()=>syncPortalDirectory('startup').catch(err=>console.error('Portal directory startup sync failed:',err.message)),10000);setInterval(()=>syncPortalDirectory('scheduled').catch(err=>console.error('Portal directory scheduled sync failed:',err.message)),PORTAL_SYNC_INTERVAL_MINUTES*60*1000);
 app.get("/healthz",async(_req,res)=>{try{const ready=await pool.query("SELECT public.recurring_schema_ready() AS ready");if(ready.rows[0]?.ready!==true)return res.status(503).json({ok:false,service:"county-timeclock",error:"Payroll schema is not ready"});return res.json({ok:true,service:"county-timeclock"});}catch(err){console.error("Health check failed",err);return res.status(503).json({ok:false,service:"county-timeclock"});}});app.get("/",(req,res)=>res.send("County Timeclock API Running"));
-app.use(createAuthRouter({requireUser,sessionStore,getBearerToken,verifyPortalToken,portalIssuer:PORTAL_ISSUER,portalAudience:PORTAL_AUDIENCE,syncPortalUser:syncPortalLogin,getUserById,audit}));app.use(createQuickPunchRouter({requireUser,requireAnyPermission,pool,audit}));app.use(createLeaveRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,userHasAnyPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createLunchRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee}));app.use(createSettingsRouter({requireUser,requireAnyPermission,pool,audit}));app.use(createRecurringSchedulesRouter({requireUser,requireAnyPermission,pool,canAccessEmployee}));const timecardOverridesRouter=express.Router();installTimecardOverrides(timecardOverridesRouter,{requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringReviewCheck:recurringPayrollReviewDays});app.use(timecardOverridesRouter);app.use(createSupervisorRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,userHasPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createPayrollRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringConflictCheck:recurringPayrollReviewDays}));app.use(createTeamStructureRouter({requireUser,requireAnyPermission,pool,audit,canManageTeamStructure,userPermissionSet}));
-app.get("/pay-periods",requireUser,async(req,res)=>{try{const current=await getCurrentPayPeriod();const config=await getPayPeriodConfig();const periodDays=Number(config.period_days);const periods=[];for(let offset=-52;offset<=1;offset+=1){const start=shiftDate(current.pay_period_start,offset*periodDays);periods.push({pay_period_start:start,pay_period_end:shiftDate(start,periodDays-1),is_current:offset===0,is_future:offset>0});}res.json({current,periods:periods.reverse()});}catch(err){console.error(err);res.status(err.statusCode||500).json({error:err.message||"Pay period lookup failed"});}});app.use(createEmployeeRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringReviewCheck:recurringPayrollReviewDays}));
+app.use(createAuthRouter({requireUser,sessionStore,getBearerToken,verifyPortalToken,portalIssuer:PORTAL_ISSUER,portalAudience:PORTAL_AUDIENCE,syncPortalUser:syncPortalLogin,getUserById,audit}));app.use(createQuickPunchRouter({requireUser,requireAnyPermission,pool,audit,lockedActor}));app.use(createLeaveRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,userHasAnyPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createLunchRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee}));app.use(createSettingsRouter({requireUser,requireAnyPermission,pool,audit}));app.use(createRecurringSchedulesRouter({requireUser,requireAnyPermission,pool,canAccessEmployee}));const timecardOverridesRouter=express.Router();installTimecardOverrides(timecardOverridesRouter,{requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringReviewCheck:recurringPayrollReviewDays});app.use(timecardOverridesRouter);app.use(createSupervisorRouter({requireUser,requireAnyPermission,pool,audit,lockedActor,canAccessEmployee,getRequestedPayPeriod,userHasPermission,recurringReviewCheck:recurringPayrollReviewDays}));app.use(createPayrollRouter({requireUser,requireAnyPermission,pool,audit,canAccessEmployee,getRequestedPayPeriod,recurringConflictCheck:recurringPayrollReviewDays}));app.use(createTeamStructureRouter({requireUser,requireAnyPermission,pool,audit,canManageTeamStructure,userPermissionSet,lockedActor}));
+app.get("/pay-periods",requireUser,async(req,res)=>{try{const current=await getCurrentPayPeriod();const config=await getPayPeriodConfig();const periodDays=Number(config.period_days);const periods=[];for(let offset=-52;offset<=1;offset+=1){const start=shiftDate(current.pay_period_start,offset*periodDays);periods.push({pay_period_start:start,pay_period_end:shiftDate(start,periodDays-1),is_current:offset===0,is_future:offset>0});}res.json({current,periods:periods.reverse()});}catch(err){console.error(err);res.status(err.statusCode||500).json({error:err.message||"Pay period lookup failed"});}});app.use(createEmployeeRouter({requireUser,requireAnyPermission,pool,audit,lockedActor,canAccessEmployee,getRequestedPayPeriod,recurringReviewCheck:recurringPayrollReviewDays}));
 app.post("/employee/change-pin",requireUser,async(req,res)=>{if(req.user.auth_source==="portal")return res.status(400).json({error:"Employee Portal users manage their password in Employee Portal"});const{new_pin}=req.body;if(!new_pin||new_pin.length<4)return res.status(400).json({error:"New PIN must be at least 4 digits"});try{await pool.query(`UPDATE employees SET pin=$1,must_change_pin=false WHERE id=$2`,[new_pin,req.user.id]);res.json({message:"PIN changed successfully"});}catch(err){console.error(err);res.status(500).send("Change PIN error");}});
 app.post("/supervisor/reset-pin",requireUser,requireAnyPermission("manage_employee_timeclock_settings"),async(req,res)=>{const{employee_id}=req.body;try{const targetResult=await pool.query(`SELECT auth_source FROM employees WHERE id=$1`,[employee_id]);if(!targetResult.rows.length)return res.status(404).json({error:"Employee not found"});if(targetResult.rows[0].auth_source==="portal")return res.status(400).json({error:"Employee Portal users do not use a TimeClock PIN"});const access=await canAccessEmployee(req.user,employee_id,["manage_employee_timeclock_settings"]);if(!access)return res.status(403).json({error:"Access denied"});await pool.query(`UPDATE employees SET pin='1111',must_change_pin=true WHERE id=$1`,[employee_id]);res.json({message:"PIN reset to 1111. Employee must change PIN at next login."});}catch(err){console.error(err);res.status(500).send("Reset PIN error");}});
 app.listen(3000,async()=>{console.log("Server running on port 3000");

@@ -44,6 +44,7 @@ function createSupervisorRouter({
   getRequestedPayPeriod,
   userHasPermission,
   recurringReviewCheck=null,
+  lockedActor=null,
 }) {
   const router = express.Router();
 
@@ -947,6 +948,7 @@ function createSupervisorRouter({
         client = await pool.connect();
         await client.query('BEGIN');
         await lockEmployeeForRecord(client,'time_entries',timeEntryId);
+        if(lockedActor)req.user=await lockedActor(client,req.user);
         const existingResult = await client.query(
           `SELECT *, to_char(clock_in::date, 'YYYY-MM-DD') AS source_date_iso
              FROM time_entries WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`,

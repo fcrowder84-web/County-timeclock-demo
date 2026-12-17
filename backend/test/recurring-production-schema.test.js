@@ -4,7 +4,7 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
-const {normalizePermissions,deriveLegacyRole}=require('../lib/permissions');
+const {normalizePermissions,deriveLegacyRole,currentAuthorizationForUser}=require('../lib/permissions');
 const path=require('node:path');
 const {Pool}=require('pg');
 const {processDay,recordReview,runRecurringGeneration}=require('../lib/recurring-generation-job');
@@ -50,6 +50,16 @@ async function main(){
       VALUES (2,'2026-11-16',40,'synthetic-test') ON CONFLICT(employee_id,effective_date) DO UPDATE SET weekly_hours_cap=40;`);
     await owner.query(read('backend/scripts/recurring-production-preflight.sql'));
     const migration=read('backend/scripts/recurring-schedules-migration.sql');
+    await assert.rejects(owner.query('SELECT recurring_schema_ready()'),e=>e.code==='42883');
+    const lockHolder=await owner.connect(),migrationClient=await owner.connect();
+    try{
+      await lockHolder.query('BEGIN');
+      await lockHolder.query('LOCK TABLE employees IN ACCESS EXCLUSIVE MODE');
+      const started=Date.now();
+      await assert.rejects(migrationClient.query(migration),e=>e.code==='55P03');
+      assert(Date.now()-started<10000,'Migration must have a bounded employee-table lock wait');
+      await migrationClient.query('ROLLBACK');
+    }finally{await lockHolder.query('ROLLBACK');lockHolder.release();migrationClient.release();}
     await owner.query(migration);
     await owner.query(migration);
     const badSchema=await owner.connect();
@@ -324,6 +334,10 @@ async function main(){
     assert.deepEqual(await unresolvedRecurringDays(app,9,period),['2026-11-26'],'A-B-A must not resurrect the acknowledgement');
     const [backToA]=await loadCoverageRows(app,[9],dayPeriod);
     assert.notEqual(backToA.facts_token,facts.facts_token);
+    const freshAck=await acknowledge(backToA.facts_token);assert.equal(freshAck.statusCode,201,JSON.stringify(freshAck.body));
+    await owner.query("UPDATE leave_entries SET quarter_hours=28 WHERE employee_id=9");
+    await owner.query("UPDATE leave_entries SET quarter_hours=32 WHERE employee_id=9");
+    assert.deepEqual(await unresolvedRecurringDays(app,9,period),['2026-11-26'],'Leave A-B-A must also invalidate the newer acknowledgment');
     // Ambiguous fall-back endpoint: the canonical shared payroll loader and
     // coverage agree on elapsed hours and the day requires review.
     await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(10,'Test','DST',10);
@@ -467,6 +481,28 @@ async function main(){
         (SELECT count(*)::int FROM leave_entries WHERE employee_id=9) leaves`)).rows[0];
       assert.deepEqual(after,before);
     }
+    await owner.query(`UPDATE employees SET department_id=10 WHERE id=9;
+      INSERT INTO employees(id,first_name,last_name,department_id,auth_source,role,portal_permissions,app_admin_scope,portal_user_id)
+      VALUES(24,'Test','Scoped Actor',10,'portal','admin','["app_admin"]','own','00000000-0000-4000-8000-000000000024'),
+        (25,'Test','Reassigned Actor',10,'portal','supervisor','["approve_timecard"]','own','00000000-0000-4000-8000-000000000025');
+      INSERT INTO supervisor_employee_assignments(supervisor_employee_id,employee_id,department_id) VALUES(25,9,10);`);
+    const authzSource=read('backend/server.js').split('async function isAssignedEmployee(')[1].split('const APPLICATION_ROLES=')[0];
+    const realAccess=vm.runInNewContext('async function isAssignedEmployee('+authzSource+';canAccessEmployee',{pool:liveApp,...require('../lib/permissions')});
+    for(const [id,role,permissions,change] of [
+      [24,'admin',['app_admin'],"UPDATE employees SET department_id=20 WHERE id=24"],
+      [25,'supervisor',['approve_timecard'],"UPDATE supervisor_employee_assignments SET active=false WHERE supervisor_employee_id=25 AND employee_id=9"]
+    ]){
+      let entered,resume;const authorized=new Promise(r=>entered=r),release=new Promise(r=>resume=r);let paused=false;
+      const scoped=createSupervisorRouter({...shared,canAccessEmployee:async(...args)=>{
+        const allowed=await realAccess(...args);
+        if(!paused){assert(allowed,'Initial scope should permit action');paused=true;entered();await release;}
+        return allowed;
+      }});
+      const rejected=makeRes();const pending=route(scoped,'post','/supervisor/approve-timecard')({user:{id,role,permissions,app_admin_scope:'own',department_id:10},body:{employee_id:9}},rejected);
+      await Promise.race([authorized,pending.then(()=>{throw Error('Returned before actor scope barrier '+JSON.stringify(rejected.body));})]);
+      try{await owner.query(change);}finally{resume();}
+      await pending;assert.equal(rejected.statusCode,403,JSON.stringify(rejected.body));
+    }
     // Two valid recovered days may be needed to validate previously approved
     // extra hours. The first commits and payroll stays blocked until the second.
     await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,weekly_hours_cap) VALUES(14,'Test','Recover Extras',10,35);
@@ -542,6 +578,64 @@ async function main(){
         }
       }finally{await holder.query('ROLLBACK');holder.release();}
     }finally{await syncOne.end();}
+    // Exercise actual requireUser + refreshPortalAuthorization, not a
+    // preauthenticated request. A held directory employee must not prevent two
+    // other Portal employees from recording their clock-outs at pool sizes 1/10.
+    const serverSource=read('backend/server.js');
+    const authSource=serverSource.slice(serverSource.indexOf('async function getUserByIdLocal('),serverSource.indexOf('function selfApprovalRouteAllowed('));
+    for(const [max,ids] of [[1,[20,21]],[10,[22,23]]]){
+      const identity=id=>'00000000-0000-4000-8000-'+String(id).padStart(12,'0');
+      for(const id of ids)await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,auth_source,portal_user_id)
+        VALUES($1,'Test','Authenticated Clock',10,'portal',$2)`,[id,identity(id)]);
+      for(const id of ids)await owner.query(`INSERT INTO time_entries(employee_id,clock_in,status,clock_in_instant)
+        VALUES($1,'2026-12-17 08:00','open','2026-12-17T08:00:00-05:00')`,[id]);
+      const directoryRows=(await owner.query("SELECT portal_user_id::text,first_name,last_name FROM employees WHERE auth_source='portal' AND active ORDER BY id")).rows;
+      const portalRecords=new Map(directoryRows.map(row=>[row.portal_user_id,{...row,exists:true,is_active:true,timeclock_access:true,
+        department_name:'Synthetic Test',permissions:['access','clock_in_out']}]));
+      const realPool=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York',max,connectionTimeoutMillis:3000});
+      const holder=await owner.connect();
+      try{
+        await holder.query('BEGIN');await holder.query('SELECT id FROM employees WHERE id=8 FOR NO KEY UPDATE');
+        let notify;const locked=new Promise(r=>notify=r);
+        const pool={query:(sql,args)=>realPool.query(sql,args),connect:async()=>{
+          const c=await realPool.connect();return {query:async(sql,args)=>{
+            const result=await c.query(sql,args);
+            if(sql.includes('pg_try_advisory_xact_lock')&&args?.[0]===portalId)notify();
+            return result;
+          },release:()=>c.release()};
+        }};
+        const context={pool,normalizePermissions,deriveLegacyRole,currentAuthorizationForUser,process:{env:{
+          PORTAL_DIRECTORY_URL:'https://fixture.invalid',PORTAL_DIRECTORY_API_KEY:'fixture',PORTAL_AUTH_CACHE_TTL_MS:'0'}},
+          fetch:async()=>({ok:true,json:async()=>({employees:directoryRows})}),AbortSignal,console,
+          fetchPortalAuthorization:async({portalUserId})=>portalRecords.get(String(portalUserId)),
+          getBearerToken:req=>req.headers.authorization,
+          sessionStore:{getActive:token=>({employee_id:Number(token),expires_at:Date.now()+60000,auth_source:'portal',permissions:['access','clock_in_out']}),destroy(){}},
+          reviewerAuth:{config:()=>({})}};
+        const auth=vm.runInNewContext('const APPLICATION_ROLES='+syncSource+';'+authSource+';({requireUser,syncPortalDirectory})',context);
+        const batch=auth.syncPortalDirectory().then(()=>null,e=>e);
+        await Promise.race([locked,batch.then(e=>{throw Error('Directory failed before identity lock '+e);})]);
+        // Only route time is pinned; authorization and directory writes use the
+        // actual database clock and real locks.
+        const at='2026-12-17T08:10:00-05:00';
+        const pin=sql=>sql.replace(/\b(?:now|statement_timestamp|clock_timestamp)\(\)/gi,()=>`('${at}'::timestamptz)`);
+        const pinned={query:(sql,args)=>realPool.query(pin(sql),args),connect:async()=>{
+          const c=await realPool.connect();return {query:(sql,args)=>c.query(pin(sql),args),release:()=>c.release()};
+        }};
+        const realLockedActor=vm.runInNewContext('async function isAssignedEmployee('+authzSource+';lockedActor',{pool:realPool,...require('../lib/permissions')});
+        const clock=createQuickPunchRouter({pool:pinned,requireUser:auth.requireUser,requireAnyPermission:()=>noop,audit:async()=>{},lockedActor:realLockedActor});
+        const results=await Promise.race([Promise.all(ids.map(async id=>{
+          const req={headers:{authorization:String(id)},body:{location_status:'unavailable'}};
+          const res=makeRes();let authorized=false;
+          await auth.requireUser(req,res,err=>{if(err)throw err;authorized=true;});
+          assert(authorized,'Authentication failed: '+JSON.stringify(res.body));
+          assert.equal(req.user.id,id);assert(req.user.permissions.includes('clock_in_out'));
+          await route(clock,'post','/clock-out')(req,res);return res;
+        })),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Authenticated concurrent clock-outs stalled for pool '+max)),5000);t.unref();})]);
+        assert(results.every(r=>r.statusCode===200),JSON.stringify(results));
+        assert(results.every(r=>new Date(r.body.entry.clock_out_instant).toISOString()===new Date(at).toISOString()));
+        assert.equal((await batch)?.code,'55P03');
+      }finally{await holder.query('ROLLBACK');holder.release();await realPool.end();}
+    }
     // Discovery cannot wait indefinitely on DDL/table-level contention.
     const discoveryBlocker=await owner.connect();
     try{

@@ -9,7 +9,7 @@ const { removePunchFromSequence } = require('../lib/punch-sequence');
 
 const PUNCH_COOLDOWN_SECONDS = 5 * 60;
 
-function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit }) {
+function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit, lockedActor=null }) {
   const router = express.Router();
   const canPunch = requireAnyPermission('clock_in_out');
 
@@ -266,6 +266,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       client = await pool.connect();
       await client.query('BEGIN');
       await lockEmployeeForRecord(client,'time_entries',entryId);
+      if(lockedActor)req.user=await lockedActor(client,req.user);
       const entryResult = await client.query(
         `SELECT * FROM time_entries WHERE id=$1 AND deleted_at IS NULL LIMIT 1 FOR UPDATE`,
         [entryId],
@@ -401,6 +402,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       });
     } catch (err) {
       if (client) await client.query('ROLLBACK').catch(() => {});
+      if(err.statusCode)return res.status(err.statusCode).json({error:err.message});
       if (err.code === '23P01') return res.status(409).json({ error: 'The remaining punch sequence would overlap another time entry.' });
       if (err.code === '23505') return res.status(409).json({ error: 'The remaining punch sequence would create a second open entry on this date.' });
       console.error(err);
@@ -454,6 +456,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       // Signing routes take the same employee row lock before checking for
       // open punches. Repeat state checks after GPS while holding that lock.
       await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [req.user.id]);
+      if(lockedActor){req.user=await lockedActor(client,req.user);if(!userHasPermission(req.user,'clock_in_out'))throw Object.assign(new Error('Clock permission removed'),{statusCode:403});}
       const punchAt = (await client.query('SELECT clock_timestamp() AS punch_at')).rows[0].punch_at;
       const finalLock = await currentTimecardLock(req.user.id, client, punchAt);
       if (finalLock.locked) {
@@ -499,6 +502,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       return res.json({ message: `${req.user.first_name} clocked in successfully`, entry: result.rows[0], metadata_recorded: Boolean(metadata) });
     } catch (err) {
       if (client) await client.query('ROLLBACK').catch(() => {});
+      if(err.statusCode)return res.status(err.statusCode).json({error:err.message});
       if (err.code === '23P01') return res.status(409).json({ error: 'This punch would overlap another time entry.' });
       if (err.code === '23505') return res.status(400).json({ error: 'You are already clocked in' });
       console.error(err);
@@ -549,6 +553,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       client=await pool.connect();
       await client.query('BEGIN');
       await lockEmployeeMutation(client,req.user.id);
+      if(lockedActor){req.user=await lockedActor(client,req.user);if(!userHasPermission(req.user,'clock_in_out'))throw Object.assign(new Error('Clock permission removed'),{statusCode:403});}
       const punchAt=(await client.query('SELECT clock_timestamp() AS punch_at')).rows[0].punch_at;
       const finalLock=await currentTimecardLock(req.user.id,client,punchAt);
       if(finalLock.locked){await client.query('ROLLBACK');return res.status(409).json({error:'This timecard has been signed and is locked.',code:'TIMECARD_LOCKED'});}
@@ -569,6 +574,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       return res.json({ message: `${req.user.first_name} clocked out successfully`, entry: result.rows[0], metadata_recorded: Boolean(metadata) });
     } catch (err) {
       if(client)await client.query('ROLLBACK').catch(()=>{});
+      if(err.statusCode)return res.status(err.statusCode).json({error:err.message});
       if (err.code === '23P01') return res.status(409).json({ error: 'This punch would overlap another time entry.' });
       console.error(err);
       return res.status(500).json({ error: 'Clock-out error' });

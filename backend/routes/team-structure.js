@@ -19,6 +19,7 @@ function createTeamStructureRouter({
   audit,
   canManageTeamStructure,
   userPermissionSet,
+  lockedActor=null,
 }) {
   const router = express.Router();
 
@@ -245,6 +246,9 @@ function createTeamStructureRouter({
 
         client = await pool.connect();
         await client.query('BEGIN');
+        await client.query('SELECT id FROM employees WHERE id IN ($1,$2) ORDER BY id FOR NO KEY UPDATE',[supervisorEmployeeId,employeeId]);
+        if(lockedActor)req.user=await lockedActor(client,req.user);
+        if(!await canManageTeamStructure(req.user,departmentId))throw Object.assign(new Error('Department scope changed'),{statusCode:403});
         const valid = await client.query(
           `SELECT COUNT(*)::int AS count
              FROM employees
@@ -293,25 +297,32 @@ function createTeamStructureRouter({
     requireUser,
     requireAnyPermission('manage_supervisor_assignments'),
     async (req, res) => {
+      let client;
       try {
         const employeeId = parsePositiveInt(req.body?.employee_id, 'employee');
         const departmentId = parsePositiveInt(req.body?.department_id, 'department');
         if (!(await canManageTeamStructure(req.user, departmentId))) {
           return res.status(403).json({ error: 'You cannot manage this department' });
         }
-        await pool.query(
+        client=await pool.connect();await client.query('BEGIN');
+        const target=await client.query('SELECT department_id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
+        if(lockedActor)req.user=await lockedActor(client,req.user);
+        if(target.rows[0]?.department_id!==departmentId||!await canManageTeamStructure(req.user,departmentId))throw Object.assign(new Error('Department scope changed'),{statusCode:403});
+        await client.query(
           `UPDATE supervisor_employee_assignments
               SET active=FALSE,ended_at=NOW()
             WHERE employee_id=$1 AND department_id=$2 AND active=TRUE`,
           [employeeId, departmentId],
         );
+        await client.query('COMMIT');
         await audit(req.user.id, 'unassign_supervisor', 'employee', employeeId, { department_id: departmentId });
         return res.json({ message: 'Employee removed from supervisor' });
       } catch (err) {
+        if(client)await client.query('ROLLBACK').catch(()=>{});
         if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
         console.error(err);
         return res.status(400).json({ error: err.message || 'Unassign failed' });
-      }
+      }finally{if(client)client.release();}
     },
   );
 
