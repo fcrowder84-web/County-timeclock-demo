@@ -209,7 +209,7 @@ async function isDepartmentHead(user,departmentId=null){
   return (role==='department_head'||user?.is_department_head===true)
     && (!departmentId||Number(user.department_id)===Number(departmentId));
 }
-async function isAssignedEmployee(user,employeeId,db=pool,lock=false){const result=await db.query(`SELECT 1 FROM supervisor_employee_assignments sea WHERE sea.employee_id=$1 AND sea.supervisor_employee_id=$2 AND sea.active=TRUE LIMIT 1`+(lock?' FOR SHARE':''),[employeeId,user.id]);return result.rows.length>0;}
+async function isAssignedEmployee(user,employeeId,db=pool,lock=false){const result=await db.query(`SELECT 1 FROM supervisor_employee_assignments sea WHERE sea.employee_id=$1 AND sea.supervisor_employee_id=$2 AND sea.active=TRUE AND sea.department_id=$3 AND EXISTS (SELECT 1 FROM employees target WHERE target.id=sea.employee_id AND target.department_id=sea.department_id) LIMIT 1`+(lock?' FOR SHARE':''),[employeeId,user.id,user.department_id]);return result.rows.length>0;}
 async function canManageTeamStructure(user,departmentId=null){
   return canManageTeamStructureScope(user,departmentId);
 }
@@ -424,8 +424,8 @@ async function upsertDirectoryEmployee(client,item,observedAt){
   return {id:inserted.rows[0].id,activated:true};
 }
 // Bound each transaction to one employee. Earlier successful authoritative
-// updates may commit; if any upsert fails, never infer missing-account removals
-// from that partially applied directory. All removals recheck their identity
+// updates may commit; one busy identity does not prevent other validated
+// snapshot updates or removals. All removals recheck their identity
 // and freshness under the same per-user mutex used by interactive auth.
 async function withPortalEmployeeTransaction(portalId,action){
   const client=await pool.connect();
@@ -464,14 +464,15 @@ async function syncPortalDirectory(trigger="scheduled"){
     const currentActive=Number(current.rows[0]?.count||0);
     if(currentActive>0&&employees.length===0)throw new Error("Portal directory returned zero employees while active Portal users exist; refusing mass deactivation");
     if(currentActive>=5&&employees.length<Math.ceil(currentActive*0.5))throw new Error(`Portal directory shrank from ${currentActive} active users to ${employees.length}; refusing automatic deactivation below 50% safety threshold`);
+    const failures=[];
     for(const item of employees){
-      const result=await withPortalEmployeeTransaction(item.portal_user_id,client=>upsertDirectoryEmployee(client,item,observedAt));
-      if(result.activated)activated++;
+      try{const result=await withPortalEmployeeTransaction(item.portal_user_id,client=>upsertDirectoryEmployee(client,item,observedAt));
+      if(result.activated)activated++;}catch(err){failures.push(err);}
     }
     const missing=await pool.query(`SELECT id,portal_user_id::text FROM employees WHERE auth_source='portal' AND active=TRUE
       AND NOT (portal_user_id::text=ANY($1::text[])) ORDER BY id`,[Array.from(ids)]);
     for(const row of missing.rows){
-      deactivated+=await withPortalEmployeeTransaction(row.portal_user_id,async client=>{
+      try{deactivated+=await withPortalEmployeeTransaction(row.portal_user_id,async client=>{
         await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[row.id]);
         const removed=await client.query(`UPDATE employees SET active=FALSE,is_active=FALSE,portal_permissions='[]'::jsonb,
           role='employee',app_admin_scope='own',access_removed_at=COALESCE(access_removed_at,NOW()),directory_sync_state='removed',last_portal_sync_at=$3::timestamptz
@@ -479,8 +480,10 @@ async function syncPortalDirectory(trigger="scheduled"){
           AND (last_portal_sync_at IS NULL OR last_portal_sync_at<=$3::timestamptz) RETURNING id`,[row.id,row.portal_user_id,observedAt]);
         if(removed.rowCount)await client.query('UPDATE department_heads SET active=FALSE WHERE employee_id=$1 AND active=TRUE',[row.id]);
         return removed.rowCount;
-      });
+      });}catch(err){failures.push(err);}
     }
+    // Report the incomplete sync for monitoring and retry on next scheduled run.
+    if(failures.length)throw failures[0];
     lastPortalSync={at:new Date().toISOString(),trigger,received:employees.length,activated,deactivated,ok:true};
     await pool.query("UPDATE portal_directory_sync_log SET completed_at=NOW(),status='success',received_count=$1,activated_count=$2,deactivated_count=$3 WHERE id=$4",[employees.length,activated,deactivated,logId]);
     return lastPortalSync;

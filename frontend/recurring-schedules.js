@@ -134,7 +134,7 @@ $('loadReview').onclick=async()=>{
  const id=$('employee').value;
  if(!id)return;
  try{
-  const rows=await api('/'+encodeURIComponent(id)+'/review');
+  const rows=await api('/'+encodeURIComponent(id)+'/review?'+new URLSearchParams({start:$('previewStart').value,end:$('previewEnd').value}));
   if($('employee').value!==id)return;
   $('reviewQueue').replaceChildren();
   for(const row of rows){const li=document.createElement('li');li.textContent=row.work_date+' · '+row.state+' · '+(reasonLabels[row.reason]||row.reason);$('reviewQueue').append(li);}

@@ -1,14 +1,14 @@
 'use strict';
 
 const {lockEmployeeMutation}=require('./employee-mutation-lock');
-const { insertPunchIntoSequence } = require('./punch-sequence');
+const { insertPunchIntoSequence, parsePunchEvent } = require('./punch-sequence');
 const {
   requireReopenForFinalized,
   invalidateApprovals,
 } = require('./payroll-approval-lock');
 
 function punchTimestamp(request) {
-  return request.requested_clock_in || request.requested_clock_out || null;
+  return request.punch_wall || request.requested_clock_in || request.requested_clock_out || null;
 }
 
 function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
@@ -37,7 +37,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
       await client.query('BEGIN');
       await lockEmployeeMutation(client,target.employee_id);
         if(!await canAccessEmployee(req.user,target.employee_id,['approve_punch_correction'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
-      const lockedResult = await client.query(`SELECT * FROM time_change_requests WHERE id=$1 FOR UPDATE`, [requestId]);
+      const lockedResult = await client.query(`SELECT *,COALESCE(requested_clock_in,requested_clock_out)::text AS punch_wall FROM time_change_requests WHERE id=$1 FOR UPDATE`, [requestId]);
       const request = lockedResult.rows[0] || null;
       if (!request) {
         await client.query('ROLLBACK');
@@ -52,7 +52,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
         return res.status(409).json({ error: 'This is not a single-punch request', code: 'NOT_SINGLE_PUNCH' });
       }
 
-      const punchAt = punchTimestamp(request);
+      const punchAt = parsePunchEvent(punchTimestamp(request)).timestamp;
       const existingDay = await client.query(
         `SELECT id FROM time_entries
           WHERE employee_id=$1 AND deleted_at IS NULL
@@ -63,7 +63,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
 
       if (!existingDay.rows.length) {
         const companionResult = await client.query(
-          `SELECT *
+          `SELECT *,COALESCE(requested_clock_in,requested_clock_out)::text AS punch_wall
              FROM time_change_requests
             WHERE employee_id=$1
               AND id<>$2
@@ -78,10 +78,9 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
         );
         const companion = companionResult.rows[0] || null;
         if (companion) {
-          const companionAt = punchTimestamp(companion);
-          const firstAt = new Date(punchAt) <= new Date(companionAt) ? punchAt : companionAt;
-          const secondAt = new Date(punchAt) <= new Date(companionAt) ? companionAt : punchAt;
-          if (new Date(secondAt) <= new Date(firstAt)) {
+          const pair = [parsePunchEvent(punchAt),parsePunchEvent(punchTimestamp(companion))].sort((a,b)=>a.instant-b.instant);
+          const firstAt=pair[0].timestamp,secondAt=pair[1].timestamp;
+          if (+pair[1].instant <= +pair[0].instant) {
             await client.query('ROLLBACK');
             return res.status(400).json({ error: 'The requested punches are not in a valid order' });
           }
@@ -95,9 +94,9 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
           });
 
           const inserted = await client.query(
-            `INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status)
-             VALUES($1,$2,$3,$4,'closed') RETURNING *`,
-            [request.employee_id, firstAt, secondAt, `Created from approved punch requests #${request.id} and #${companion.id}`],
+            `INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status,clock_in_instant,clock_out_instant)
+             VALUES($1,$2,$3,$4,'closed',$5,$6) RETURNING *`,
+            [request.employee_id, firstAt, secondAt, `Created from approved punch requests #${request.id} and #${companion.id}`,pair[0].instant,pair[1].instant],
           );
           await client.query(
             `INSERT INTO time_entry_audit(

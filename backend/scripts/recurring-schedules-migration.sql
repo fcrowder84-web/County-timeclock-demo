@@ -195,6 +195,23 @@ CREATE TRIGGER recurring_coverage_waiver_change AFTER INSERT OR UPDATE OR DELETE
 CREATE TRIGGER recurring_coverage_lunch_change AFTER INSERT OR UPDATE OR DELETE ON forced_lunch_setting_history FOR EACH ROW EXECUTE FUNCTION recurring_record_coverage_change('effective_date','range');
 CREATE TRIGGER recurring_coverage_schedule_change AFTER INSERT OR UPDATE OR DELETE ON recurring_schedule_revisions FOR EACH ROW EXECUTE FUNCTION recurring_record_coverage_change('effective_date','range');
 CREATE TRIGGER recurring_coverage_employment_change AFTER INSERT OR UPDATE OR DELETE ON recurring_employment_gaps FOR EACH ROW EXECUTE FUNCTION recurring_record_coverage_change('start_date','range');
+-- End incompatible assignments in the same transaction as organizational changes.
+CREATE FUNCTION recurring_end_obsolete_assignments() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $assign$
+BEGIN
+ IF NEW.department_id IS DISTINCT FROM OLD.department_id OR (OLD.active AND NOT NEW.active) THEN
+   UPDATE public.supervisor_employee_assignments SET active=false,ended_at=now()
+     WHERE active AND (employee_id=NEW.id OR supervisor_employee_id=NEW.id)
+       AND (NOT NEW.active OR department_id IS DISTINCT FROM NEW.department_id);
+ END IF;
+ RETURN NEW;
+END $assign$;
+REVOKE ALL ON FUNCTION recurring_end_obsolete_assignments() FROM PUBLIC;
+CREATE TRIGGER recurring_end_obsolete_assignments AFTER UPDATE OF department_id,active ON employees
+ FOR EACH ROW EXECUTE FUNCTION recurring_end_obsolete_assignments();
+UPDATE supervisor_employee_assignments sea SET active=false,ended_at=now()
+ WHERE sea.active AND NOT EXISTS(SELECT 1 FROM employees e JOIN employees s ON s.id=sea.supervisor_employee_id
+ WHERE e.id=sea.employee_id AND e.active AND s.active AND e.department_id=sea.department_id AND s.department_id=sea.department_id);
+
 CREATE FUNCTION recurring_schema_signature() RETURNS text LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $signature$
 SELECT md5(jsonb_build_object(
     'relations',(SELECT jsonb_agg(jsonb_build_array(c.relname,c.relkind,c.relacl::text) ORDER BY c.relname)
@@ -227,6 +244,13 @@ CREATE FUNCTION recurring_schema_ready() RETURNS boolean LANGUAGE sql STABLE SET
    AND has_table_privilege(current_user,'public.department_heads','SELECT') AND has_table_privilege(current_user,'public.department_heads','UPDATE')
    AND has_table_privilege(current_user,'public.supervisor_employee_assignments','SELECT') AND has_table_privilege(current_user,'public.supervisor_employee_assignments','UPDATE')
    AND has_table_privilege(current_user,'public.timeclock_audit_log','INSERT')
+   AND has_table_privilege(current_user,'public.time_entry_audit','INSERT')
+   AND NOT has_table_privilege(current_user,'public.time_entries','DELETE')
+   AND NOT has_table_privilege(current_user,'public.timeclock_audit_log','UPDATE,DELETE')
+   AND NOT has_table_privilege(current_user,'public.time_entry_audit','UPDATE,DELETE')
+   AND has_sequence_privilege(current_user,'public.time_entries_id_seq','USAGE')
+   AND has_sequence_privilege(current_user,'public.timeclock_audit_log_id_seq','USAGE')
+   AND has_sequence_privilege(current_user,'public.time_entry_audit_id_seq','USAGE')
    AND has_sequence_privilege(current_user,'public.recurring_schedule_revisions_id_seq','USAGE')
    AND has_sequence_privilege(current_user,'public.recurring_generation_days_id_seq','USAGE')
    AND has_sequence_privilege(current_user,'public.recurring_coverage_acknowledgments_id_seq','USAGE')

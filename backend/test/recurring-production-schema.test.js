@@ -10,7 +10,7 @@ const {Pool}=require('pg');
 const {processDay,recordReview,runRecurringGeneration}=require('../lib/recurring-generation-job');
 const {findGeneration}=require('../lib/recurring-generation-store');
 const {recurringConflictDays,recurringPayrollReviewDays,unresolvedRecurringDays,coverageNeedsReview,loadCoverageRows}=require('../lib/recurring-generation-conflicts');
-const {replaceDayPunchSequence}=require('../lib/punch-sequence');
+const {replaceDayPunchSequence,insertPunchIntoSequence,removePunchFromSequence}=require('../lib/punch-sequence');
 const {createQuickPunchRouter}=require('../routes/quick-punch');
 const {createLeaveRouter}=require('../routes/leave');
 const {createPayrollRouter,finalizationState}=require('../routes/payroll');
@@ -80,6 +80,14 @@ async function main(){
     await owner.query('ALTER TABLE recurring_generation_days ADD COLUMN readiness_drift integer');
     assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
     await owner.query('ALTER TABLE recurring_generation_days DROP COLUMN readiness_drift');
+    assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
+    // Effective privileges, including inherited grants, must be checked.
+    await owner.query('REVOKE USAGE ON SEQUENCE time_entry_audit_id_seq FROM timeclock_app');
+    assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
+    await owner.query('GRANT USAGE ON SEQUENCE time_entry_audit_id_seq TO timeclock_app');
+    await owner.query('CREATE ROLE audit_drift; GRANT UPDATE ON time_entry_audit TO audit_drift; GRANT audit_drift TO timeclock_app');
+    assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
+    await owner.query('REVOKE audit_drift FROM timeclock_app; REVOKE UPDATE ON time_entry_audit FROM audit_drift; DROP ROLE audit_drift');
     assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
     const first=await processDay(app,2,'2026-11-18',{enforceRecoveryWindow:false});
     assert.equal(first.state,'generated',JSON.stringify(first));
@@ -407,6 +415,18 @@ async function main(){
       assert.equal(new Date(outRes.body.entry.clock_out_instant).toISOString(),new Date(end).toISOString());
       assert.deepEqual(await recurringPayrollReviewDays(app,id,past),[]);
       assert.equal((await loadExtraHoursSummary(app,id,past)).summary.period.total_worked_hours,hours);
+      if(id===18){
+        const correction=await liveApp.connect();
+        try{
+          await correction.query('BEGIN');
+          const changed=await replaceDayPunchSequence({client:correction,employeeId:id,workDate:'2026-11-01',punches:[start.replace('T',' '),end.replace('T',' ')],actorEmployeeId:1,reason:'Verified same punches'});
+          assert.equal(new Date(changed.entries[0].clock_in_instant).toISOString(),new Date(start).toISOString());
+          const added=await insertPunchIntoSequence({client:correction,employeeId:id,punchAt:'2026-11-01 02:30',actorEmployeeId:1,reason:'Additional punch'});
+          await removePunchFromSequence({client:correction,employeeId:id,timeEntryId:added.entries[1].id,punchKind:'in',actorEmployeeId:1,reason:'Remove additional punch'});
+          await correction.query('COMMIT');
+        }catch(err){await correction.query('ROLLBACK');throw err;}finally{correction.release();}
+        assert.equal((await loadExtraHoursSummary(app,id,past)).summary.period.total_worked_hours,hours);
+      }
       const scoped={...shared,canAccessEmployee:async(_u,target)=>Number(target)===id};
       const signed=makeRes();await route(createEmployeeRouter(scoped),'post','/submit-timecard')({user:{id}},signed);
       assert.equal(signed.statusCode,200,JSON.stringify(signed.body));
@@ -525,6 +545,12 @@ async function main(){
       try{await owner.query(change);}finally{resume();}
       await pending;assert.equal(rejected.statusCode,403,JSON.stringify(rejected.body));
     }
+    // A transferred employee cannot retain an active cross-department assignment.
+    await owner.query("UPDATE supervisor_employee_assignments SET active=true,ended_at=NULL WHERE supervisor_employee_id=25 AND employee_id=9");
+    await owner.query('UPDATE employees SET department_id=20 WHERE id=9');
+    assert.equal((await owner.query('SELECT active FROM supervisor_employee_assignments WHERE supervisor_employee_id=25 AND employee_id=9')).rows[0].active,false);
+    assert.equal(await realAccess({id:25,role:'supervisor',department_id:10,permissions:['approve_timecard']},9,['approve_timecard']),false);
+    await owner.query('UPDATE employees SET department_id=10 WHERE id=9');
     // Two valid recovered days may be needed to validate previously approved
     // extra hours. The first commits and payroll stays blocked until the second.
     await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,weekly_hours_cap) VALUES(14,'Test','Recover Extras',10,35);
@@ -701,7 +727,7 @@ async function main(){
     const scopedWorker=(pool,interrupt=false)=>({connect:async()=>{
       const c=await pool.connect();return {query:async(sql,args)=>{
         if(sql.includes('FROM dates d CROSS JOIN bounds b')){const at=sql.lastIndexOf('WHERE r.state=');sql=sql.slice(0,at)+sql.slice(at).replace('WHERE r.state=', 'WHERE d.employee_id=15 AND r.state=');}
-        const result=await c.query(sql,args);
+        const result=await c.query(sql.replace(/\b(?:now|clock_timestamp)\(\)/gi, "('2026-12-17 12:00:00-05:00'::timestamptz)"),args);
         if(interrupt&&sql.includes('INSERT INTO recurring_generation_days')){
           reservationReached();await resume;throw Error('Synthetic interruption after ledger reservation');
         }

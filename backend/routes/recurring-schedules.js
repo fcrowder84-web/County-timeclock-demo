@@ -78,12 +78,14 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
         UNION ALL SELECT to_char(g.work_date,'YYYY-MM-DD'),'review','coverage_changed',g.created_at,g.created_at
         FROM recurring_generation_days g WHERE g.employee_id=$1
         ORDER BY work_date DESC`,[id]);
-      const recent=(await db.query(`SELECT to_char((now() AT TIME ZONE 'America/New_York')::date-31,'YYYY-MM-DD') AS start,
+      const requested=req.query?.start||req.query?.end;
+      if(requested)enumerateDays(req.query.start,req.query.end,31);
+      const recent=requested?{start:req.query.start,end:req.query.end}:(await db.query(`SELECT to_char((now() AT TIME ZONE 'America/New_York')::date-31,'YYYY-MM-DD') AS start,
         to_char((now() AT TIME ZONE 'America/New_York')::date-1,'YYYY-MM-DD') AS end`)).rows[0];
-      const rowsByDay=new Map(result.rows.map(r=>[r.work_date,r]));
+      const rowsByDay=new Map(result.rows.filter(r=>!requested||(r.work_date>=recent.start&&r.work_date<=recent.end)).map(r=>[r.work_date,r]));
       const recentDates=await recurringReviewDaysByEmployee(db,[id],{pay_period_start:recent.start,pay_period_end:recent.end},{includeFuture:false});
       for(const day of recentDates.get(id)||[])if(!rowsByDay.has(day))rowsByDay.set(day,{work_date:day,state:'review',reason:'missing_or_unverified_coverage',first_attempt_at:null,last_attempt_at:null});
-      const older=result.rows.filter(r=>r.work_date<recent.start);
+      const older=requested?[]:result.rows.filter(r=>r.work_date<recent.start);
       const olderDates=older.map(r=>r.work_date);
       const oldMissing=new Set();
       // Query only bounded chunks of historical dates, not a multi-year date series.

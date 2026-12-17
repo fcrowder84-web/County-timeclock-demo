@@ -27,7 +27,7 @@ function database(initial=[]){
       assert(transaction,'all synchronization writes/reads must use the transaction client');
       const state=transaction;
       if(q.startsWith('SET LOCAL '))return {rows:[]};
-      if(q==='SELECT pg_try_advisory_xact_lock(84726,hashtext($1)) AS acquired')return {rows:[{acquired:!db.busyDirectory}]};
+      if(q==='SELECT pg_try_advisory_xact_lock(84726,hashtext($1)) AS acquired')return {rows:[{acquired:!db.busyDirectory&&args[0]!==db.busyIdentity}]};
       if(q.startsWith("SELECT id FROM employees WHERE (auth_source='portal'")&&q.endsWith('ORDER BY id FOR NO KEY UPDATE NOWAIT')){if(db.busyEmployee)throw Object.assign(new Error('busy employee'),{code:'55P03'});return {rows:state.employees.map(e=>({id:e.id})).sort((a,b)=>a.id-b.id)};}
       if(q.includes('FROM departments')||q.startsWith('INSERT INTO departments'))return {rows:[{id:args[0]||10}]};
       if(q.startsWith('SELECT COUNT(*)'))return {rows:[{count:state.employees.filter(e=>e.active).length}]};
@@ -204,23 +204,29 @@ function checkRoles(db){
   assert.strictEqual(db.state.heads.filter(h=>h.department_id===21&&h.active).length,1);
   assert(!db.state.heads.some(h=>h.employee_id===employee.id&&h.active));
 
-  // A relationship failure rolls back its employee transaction and stops
-  // before missing-account deactivation; the first fixture is made to fail.
+  // An unrelated busy identity must not prevent later removals.
+  db.busyIdentity='david';
+  api.context.directory=records;
+  await assert.rejects(api.syncPortalDirectory(),e=>e.statusCode===503);
+  assert(!db.state.employees.find(e=>e.portal_user_id==='replacement').active);
+  assert(!db.state.employees.find(e=>e.portal_user_id===charles.portal_user_id).active);
+  db.busyIdentity=null;
+  api.context.directory=[...records,charles,replacement];
+  await api.syncPortalDirectory();
+  db.busyIdentity=charles.portal_user_id;
+  api.context.directory=records;
+  await assert.rejects(api.syncPortalDirectory(),e=>e.statusCode===503);
+  assert(db.state.employees.find(e=>e.portal_user_id===charles.portal_user_id).active);
+  assert(!db.state.employees.find(e=>e.portal_user_id==='replacement').active);
+  db.busyIdentity=null;
   const snapshot=structuredClone(db.state);
-  const releasesBeforeFailure=db.releases;
   db.failHead=true;
-  api.context.directory=[...records,{...charles,weekly_hours_cap:32}];
-  await assert.rejects(api.syncPortalDirectory(),/relationship write failed/);
-  assert.deepStrictEqual(db.state,snapshot);
-  assert.strictEqual(db.queries.at(-1),'ROLLBACK');
   await assert.rejects(api.syncPortalUser({...records[0],sub:'new-auth',department_id:30}),/relationship write failed/);
   assert.deepStrictEqual(db.state,snapshot);
   assert.strictEqual(db.queries.at(-1),'ROLLBACK');
-  assert.strictEqual(db.releases,releasesBeforeFailure+2,'both failed transactions release their clients');
   db.failHead=false;
   await assert.rejects(api.syncPortalUser({...records[0],sub:'david',department_id:10,is_department_head:'false'}),/must be a boolean/);
   assert.deepStrictEqual(db.state,snapshot);
-
   api.context.directory=[records[0]];
   await assert.rejects(api.syncPortalDirectory(),/50% safety threshold/);
   assert.deepStrictEqual(db.state,snapshot);

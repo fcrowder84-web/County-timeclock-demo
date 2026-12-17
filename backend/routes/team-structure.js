@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const {userHasPermission}=require('../lib/permissions');
 
 function parsePositiveInt(value, label) {
   const parsed = Number(value);
@@ -248,6 +249,7 @@ function createTeamStructureRouter({
         await client.query('BEGIN');
         await client.query('SELECT id FROM employees WHERE id IN ($1,$2) ORDER BY id FOR NO KEY UPDATE',[supervisorEmployeeId,employeeId]);
         if(lockedActor)req.user=await lockedActor(client,req.user);
+        if(!userHasPermission(req.user,'manage_supervisor_assignments'))throw Object.assign(new Error('Assignment permission required'),{statusCode:403});
         if(!await canManageTeamStructure(req.user,departmentId))throw Object.assign(new Error('Department scope changed'),{statusCode:403});
         const valid = await client.query(
           `SELECT COUNT(*)::int AS count
@@ -307,16 +309,17 @@ function createTeamStructureRouter({
         client=await pool.connect();await client.query('BEGIN');
         const target=await client.query('SELECT department_id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
         if(lockedActor)req.user=await lockedActor(client,req.user);
+        if(!userHasPermission(req.user,'manage_supervisor_assignments'))throw Object.assign(new Error('Assignment permission required'),{statusCode:403});
         if(target.rows[0]?.department_id!==departmentId||!await canManageTeamStructure(req.user,departmentId))throw Object.assign(new Error('Department scope changed'),{statusCode:403});
-        await client.query(
+        const removed=await client.query(
           `UPDATE supervisor_employee_assignments
               SET active=FALSE,ended_at=NOW()
-            WHERE employee_id=$1 AND department_id=$2 AND active=TRUE`,
-          [employeeId, departmentId],
+            WHERE employee_id=$1 AND active=TRUE RETURNING id`,
+          [employeeId],
         );
         await client.query('COMMIT');
         await audit(req.user.id, 'unassign_supervisor', 'employee', employeeId, { department_id: departmentId });
-        return res.json({ message: 'Employee removed from supervisor' });
+        return res.json({ message: removed.rowCount?'Employee removed from supervisor':'No active assignment found', removed_count:removed.rowCount });
       } catch (err) {
         if(client)await client.query('ROLLBACK').catch(()=>{});
         if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });

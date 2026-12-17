@@ -27,11 +27,11 @@ async function main(){
       CREATE TABLE employees(id integer PRIMARY KEY,department_id integer,first_name text,last_name text,active boolean,is_active boolean);
       ALTER TABLE employees ADD COLUMN weekly_hours_cap numeric, ADD COLUMN access_removed_at timestamptz;
       CREATE TABLE department_heads(employee_id integer,department_id integer,active boolean);
-      CREATE TABLE supervisor_employee_assignments(employee_id integer,supervisor_employee_id integer,active boolean);
+      CREATE TABLE supervisor_employee_assignments(employee_id integer,supervisor_employee_id integer,department_id integer,active boolean,ended_at timestamptz);
       CREATE TABLE timeclock_audit_log(id serial PRIMARY KEY,actor_employee_id integer,action text,target_type text,target_id text,details jsonb);
       CREATE TABLE pay_period_approvals(employee_id integer,pay_period_start date,pay_period_end date,status text,employee_signed_at timestamptz,supervisor_approved_at timestamptz,payroll_finalized_at timestamptz);
       CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamp,clock_out timestamp,deleted_at timestamptz,notes text,status text,deleted_by_employee_id integer,deletion_reason text);
-      CREATE TABLE time_entry_audit(time_entry_id integer,changed_by_employee_id integer,old_clock_in timestamp,old_clock_out timestamp,new_clock_in timestamp,new_clock_out timestamp,reason text);
+      CREATE TABLE time_entry_audit(id serial PRIMARY KEY,time_entry_id integer,changed_by_employee_id integer,old_clock_in timestamp,old_clock_out timestamp,new_clock_in timestamp,new_clock_out timestamp,reason text);
       CREATE TABLE leave_entries(employee_id integer,leave_date date,status text,quarter_hours integer,leave_type text DEFAULT 'vacation');
       CREATE TABLE time_change_requests(id serial PRIMARY KEY,employee_id integer,time_entry_id integer,status text,requested_clock_in timestamptz,requested_clock_out timestamptz);
       CREATE TABLE forced_lunch_waiver_requests(employee_id integer,work_date date,status text);
@@ -48,7 +48,7 @@ async function main(){
       GRANT SELECT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings,department_heads,supervisor_employee_assignments TO timeclock_app;
       GRANT INSERT ON timeclock_audit_log,time_entries,time_entry_audit TO timeclock_app;
       GRANT USAGE,SELECT ON SEQUENCE time_entries_id_seq TO timeclock_app;
-      GRANT USAGE,SELECT ON SEQUENCE timeclock_audit_log_id_seq TO timeclock_app;
+      GRANT USAGE,SELECT ON SEQUENCE timeclock_audit_log_id_seq,time_entry_audit_id_seq TO timeclock_app;
     `);
     await owner.query(fs.readFileSync(path.join(__dirname,'../scripts/recurring-schedules-migration.sql'),'utf8'));
     // Fixed historical revision for the dry-run; the UI/API intentionally cannot backdate.
@@ -72,7 +72,7 @@ async function main(){
     assert.deepEqual((await call('','scoped')).data.employees.map(x=>x.id).sort(),[1,2]);
     assert.equal((await call('/3/history','scoped')).status,403);
     assert.equal((await call('/3/preview?start=2026-12-01&end=2026-12-01','scoped')).status,403);
-    const emptyQueue=await call('/2/review');
+    const emptyQueue=await call('/2/review?start=2026-11-02&end=2026-11-02');
     assert.equal(emptyQueue.status,200);
     assert(emptyQueue.data.some(r=>r.reason==='missing_or_unverified_coverage'&&r.first_attempt_at===null),'Disabled generation must still surface recent missing coverage');
     const listed=await call();
