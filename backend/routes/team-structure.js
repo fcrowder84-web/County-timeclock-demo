@@ -318,7 +318,7 @@ function createTeamStructureRouter({
           [employeeId],
         );
         await client.query('COMMIT');
-        await audit(req.user.id, 'unassign_supervisor', 'employee', employeeId, { department_id: departmentId });
+        await audit(req.user.id, 'unassign_supervisor', 'employee', employeeId, { department_id: departmentId, removed_count: removed.rowCount },client);
         return res.json({ message: removed.rowCount?'Employee removed from supervisor':'No active assignment found', removed_count:removed.rowCount });
       } catch (err) {
         if(client)await client.query('ROLLBACK').catch(()=>{});
