@@ -92,6 +92,23 @@ async function main(){
     assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
     await owner.query('REVOKE audit_drift FROM timeclock_app; REVOKE UPDATE ON time_entry_audit FROM audit_drift; DROP ROLE audit_drift');
     assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
+    // The pre-deploy and runtime checks must reject the same missing
+    // grants and inherited column-level audit mutation privileges.
+    async function rejectPrivilegeDrift(change,restore,pattern){
+      await owner.query(change);
+      try{
+        assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
+        const preflight=await owner.connect();
+        try{await assert.rejects(preflight.query(read('backend/scripts/recurring-production-preflight.sql')),pattern);}
+        finally{await preflight.query('ROLLBACK');preflight.release();}
+      }finally{await owner.query(restore);}
+      assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
+    }
+    await rejectPrivilegeDrift('REVOKE UPDATE ON employees FROM timeclock_app','GRANT UPDATE ON employees TO timeclock_app',/row lock on employees/);
+    await rejectPrivilegeDrift('REVOKE INSERT ON supervisor_employee_assignments FROM timeclock_app','GRANT INSERT ON supervisor_employee_assignments TO timeclock_app',/cannot insert into supervisor_employee_assignments/);
+    await rejectPrivilegeDrift('REVOKE USAGE ON SEQUENCE supervisor_employee_assignments_id_seq FROM timeclock_app','GRANT USAGE ON SEQUENCE supervisor_employee_assignments_id_seq TO timeclock_app',/allocate IDs on supervisor_employee_assignments_id_seq/);
+    await rejectPrivilegeDrift('CREATE ROLE column_audit_drift; GRANT UPDATE(reason) ON time_entry_audit TO column_audit_drift; GRANT column_audit_drift TO timeclock_app',
+      'REVOKE column_audit_drift FROM timeclock_app; REVOKE UPDATE(reason) ON time_entry_audit FROM column_audit_drift; DROP ROLE column_audit_drift',/Audit history not append-only/);
     const first=await processDay(app,2,'2026-11-18',{enforceRecoveryWindow:false});
     assert.equal(first.state,'generated',JSON.stringify(first));
     const punches=await owner.query(`SELECT to_char(clock_in,'HH24:MI') AS ci,to_char(clock_out,'HH24:MI') AS co FROM time_entries WHERE employee_id=2 AND deleted_at IS NULL ORDER BY clock_in`);
@@ -844,6 +861,28 @@ async function main(){
     assert.equal((await owner.query('SELECT count(*)::int n FROM time_entry_audit a JOIN time_entries e ON e.id=a.time_entry_id WHERE e.employee_id=28')).rows[0].n,0);
     const gap=await callCorrection(testEmployee,'/supervisor/add-time-entry',manager,{employee_id:28,clock_in:'2026-03-08 02:15',clock_out:'2026-03-08 04:00',reason:'Nonexistent time'});
     assert.equal(gap.statusCode,409,JSON.stringify(gap.body));
+    }
+    // Assignment mutations and mandatory audit records are indivisible.
+    {
+      const team=createTeamStructureRouter({...shared,canManageTeamStructure:async()=>true});
+      const manager={id:1,role:'admin',app_admin_scope:'all',permissions:['app_admin']};
+      await owner.query('INSERT INTO supervisor_employee_assignments(supervisor_employee_id,employee_id,department_id) VALUES(26,28,10)');
+      const assignmentRows=async()=>(await owner.query('SELECT * FROM supervisor_employee_assignments WHERE employee_id=28 ORDER BY id')).rows;
+      const call=async action=>{const res=makeRes();await route(team,'post','/supervisor/team-structure/'+action)({user:manager,body:{employee_id:28,supervisor_employee_id:27,department_id:10}},res);return res;};
+      const before=await assignmentRows();
+      await owner.query('REVOKE INSERT ON timeclock_audit_log FROM timeclock_app');
+      try{
+        for(const action of ['assign','unassign']){
+          const rejected=await call(action);
+          assert(rejected.statusCode>=400,JSON.stringify(rejected.body));
+          assert.deepEqual(await assignmentRows(),before,'Audit failure must roll back '+action);
+        }
+      }finally{await owner.query('GRANT INSERT ON timeclock_audit_log TO timeclock_app');}
+      assert.equal((await call('assign')).statusCode,200);
+      assert.equal((await assignmentRows()).filter(r=>r.active)[0].supervisor_employee_id,27);
+      assert.equal((await call('unassign')).statusCode,200);
+      assert.equal((await assignmentRows()).filter(r=>r.active).length,0);
+      assert.equal((await owner.query("SELECT COUNT(*)::int n FROM timeclock_audit_log WHERE target_id='28' AND action IN ('assign_supervisor','unassign_supervisor')")).rows[0].n,2);
     }
     console.log('Recurring generation repository-schema integration tests: PASS');
   }finally{if(liveApp)await liveApp.end();if(app)await app.end();await owner.end();}

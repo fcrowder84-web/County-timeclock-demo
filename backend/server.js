@@ -1,5 +1,6 @@
 const express = require("express");
 const { Pool } = require("pg");
+const {writeAudit}=require("./lib/audit-log");
 const {
   PERMISSION_GROUPS,
   unique,
@@ -45,7 +46,12 @@ const SESSION_TTL_MS = Number(process.env.SESSION_TTL_HOURS || 8) * 60 * 60 * 10
 const PORTAL_ISSUER = process.env.TIMECLOCK_SSO_ISSUER || "edgefield-employee-portal";
 const PORTAL_AUDIENCE = process.env.TIMECLOCK_SSO_AUDIENCE || "edgefield-timeclock";
 const sessionStore = createSessionStore({ ttlMs: SESSION_TTL_MS });
-async function audit(actorEmployeeId, action, targetType = null, targetId = null, details = null, db = pool) { try { await (db||pool).query(`INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details) VALUES($1,$2,$3,$4,$5)`, [actorEmployeeId || null, action, targetType, targetId == null ? null : String(targetId), details || null]); } catch (err) { console.error("Audit log error", err); } }
+// Legacy callers retain best-effort activity logging. Transactional
+// mutations that require audit durability use writeAudit directly.
+async function audit(actorEmployeeId,action,targetType=null,targetId=null,details=null,db=pool){
+  try{await writeAudit(db||pool,actorEmployeeId,action,targetType,targetId,details);}
+  catch(err){console.error("Audit log error",err);}
+}
 async function getPayPeriodConfig() { const result = await pool.query(`SELECT MAX(CASE WHEN key = 'pay_period_start_date' THEN value END)::date AS anchor_date, MAX(CASE WHEN key = 'pay_period_length_days' THEN value END)::int AS period_days, CURRENT_DATE AS current_date FROM settings`); const config = result.rows[0]; if (!config?.anchor_date || !config?.period_days) throw new Error("Pay period settings are incomplete"); return config; }
 async function getPayPeriod(requestedStart = null) { const config = await getPayPeriodConfig(); return resolvePayPeriod({ anchorDate: config.anchor_date, periodDays: config.period_days, targetDate: config.current_date, requestedStart }); }
 async function getCurrentPayPeriod() { return getPayPeriod(); }

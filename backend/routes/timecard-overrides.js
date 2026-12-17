@@ -1,4 +1,5 @@
 'use strict';
+const {writeAudit}=require('../lib/audit-log');
 
 const { loadExtraHoursSummary } = require('../lib/timecard-extra-approval');
 const {assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
@@ -133,11 +134,7 @@ function installTimecardOverrides(router, {
          VALUES($1,$2,$3,NOW(),$4,$5,'supervisor_approved')`,
         [employeeId,period.pay_period_start,period.pay_period_end,req.user.id,reason],
       );
-      await client.query(
-        `INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details)
-         VALUES($1,'override_employee_timecard_signoff','employee',$2,$3)`,
-        [req.user.id,String(employeeId),JSON.stringify({...period,reason})],
-      );
+      await writeAudit(client,req.user.id,'override_employee_timecard_signoff','employee',employeeId,{...period,reason});
       await client.query('COMMIT');
       return res.json({message:'Supervisor approved timecard without employee signature'});
     } catch(err) {

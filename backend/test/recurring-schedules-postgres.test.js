@@ -27,7 +27,7 @@ async function main(){
       CREATE TABLE employees(id integer PRIMARY KEY,department_id integer,first_name text,last_name text,active boolean,is_active boolean);
       ALTER TABLE employees ADD COLUMN weekly_hours_cap numeric, ADD COLUMN access_removed_at timestamptz;
       CREATE TABLE department_heads(employee_id integer,department_id integer,active boolean);
-      CREATE TABLE supervisor_employee_assignments(employee_id integer,supervisor_employee_id integer,department_id integer,active boolean,ended_at timestamptz);
+      CREATE TABLE supervisor_employee_assignments(id bigserial PRIMARY KEY,employee_id integer,supervisor_employee_id integer,department_id integer,active boolean,ended_at timestamptz);
       CREATE TABLE timeclock_audit_log(id serial PRIMARY KEY,actor_employee_id integer,action text,target_type text,target_id text,details jsonb);
       CREATE TABLE pay_period_approvals(employee_id integer,pay_period_start date,pay_period_end date,status text,employee_signed_at timestamptz,supervisor_approved_at timestamptz,payroll_finalized_at timestamptz);
       CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamp,clock_out timestamp,deleted_at timestamptz,notes text,status text,deleted_by_employee_id integer,deletion_reason text);
@@ -46,9 +46,9 @@ async function main(){
       GRANT USAGE ON SCHEMA public TO timeclock_app;
       GRANT SELECT ON ALL TABLES IN SCHEMA public TO timeclock_app;
       GRANT SELECT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings,department_heads,supervisor_employee_assignments TO timeclock_app;
-      GRANT INSERT ON timeclock_audit_log,time_entries,time_entry_audit TO timeclock_app;
+      GRANT INSERT ON timeclock_audit_log,time_entries,time_entry_audit,supervisor_employee_assignments,time_change_requests TO timeclock_app;
       GRANT USAGE,SELECT ON SEQUENCE time_entries_id_seq TO timeclock_app;
-      GRANT USAGE,SELECT ON SEQUENCE timeclock_audit_log_id_seq,time_entry_audit_id_seq TO timeclock_app;
+      GRANT USAGE,SELECT ON SEQUENCE timeclock_audit_log_id_seq,time_entry_audit_id_seq,supervisor_employee_assignments_id_seq,time_change_requests_id_seq TO timeclock_app;
     `);
     await owner.query(fs.readFileSync(path.join(__dirname,'../scripts/recurring-schedules-migration.sql'),'utf8'));
     // Fixed historical revision for the dry-run; the UI/API intentionally cannot backdate.

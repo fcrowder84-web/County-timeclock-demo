@@ -20,13 +20,17 @@ BEGIN
   FOREACH t IN ARRAY ARRAY['employees','department_heads','supervisor_employee_assignments'] LOOP
     IF NOT has_table_privilege('timeclock_app','public.'||t,'UPDATE') THEN RAISE EXCEPTION 'App role cannot acquire row lock on %',t; END IF;
   END LOOP;
-  FOREACH t IN ARRAY ARRAY['time_entries','timeclock_audit_log','time_entry_audit'] LOOP
+  FOREACH t IN ARRAY ARRAY['time_entries','time_change_requests','supervisor_employee_assignments','timeclock_audit_log','time_entry_audit'] LOOP
     IF NOT has_table_privilege('timeclock_app','public.'||t,'INSERT') THEN RAISE EXCEPTION 'App role cannot insert into %',t; END IF;
   END LOOP;
+  IF NOT has_table_privilege('timeclock_app','public.time_change_requests','UPDATE') THEN RAISE EXCEPTION 'App role cannot update correction requests'; END IF;
+  FOREACH t IN ARRAY ARRAY['time_entries_id_seq','time_change_requests_id_seq','supervisor_employee_assignments_id_seq','timeclock_audit_log_id_seq','time_entry_audit_id_seq'] LOOP
+    IF NOT has_sequence_privilege('timeclock_app','public.'||t,'USAGE') THEN RAISE EXCEPTION 'App role cannot allocate IDs on %',t; END IF;
+  END LOOP;
   IF NOT has_table_privilege('timeclock_app','public.time_entries','UPDATE') THEN RAISE EXCEPTION 'App role cannot correct punches'; END IF;
-  IF has_table_privilege('timeclock_app','public.time_entries','DELETE') THEN RAISE EXCEPTION 'App role unexpectedly has physical DELETE on time_entries'; END IF;
+  IF has_table_privilege('timeclock_app','public.time_entries','DELETE,TRUNCATE') THEN RAISE EXCEPTION 'App role unexpectedly has physical DELETE or TRUNCATE on time_entries'; END IF;
   FOREACH t IN ARRAY ARRAY['timeclock_audit_log','time_entry_audit'] LOOP
-    IF has_table_privilege('timeclock_app','public.'||t,'UPDATE') OR has_table_privilege('timeclock_app','public.'||t,'DELETE') THEN
+    IF has_any_column_privilege('timeclock_app','public.'||t,'UPDATE') OR has_table_privilege('timeclock_app','public.'||t,'DELETE,TRUNCATE') THEN
       RAISE EXCEPTION 'Audit history not append-only: %',t;
     END IF;
   END LOOP;
@@ -39,6 +43,7 @@ BEGIN
     ('time_entries','pending_clock_in','timestamp without time zone'),('time_entries','pending_clock_out','timestamp without time zone'),
     ('time_entries','notes','text'),('time_entries','status','text'),('time_entries','deletion_reason','text'),
     ('time_entries','deleted_by_employee_id','integer'),('time_change_requests','id','integer'),
+    ('time_change_requests','requested_clock_in','timestamp without time zone'),('time_change_requests','requested_clock_out','timestamp without time zone'),
     ('leave_entries','quarter_hours','integer'),('leave_entries','leave_date','date'),
     ('timeclock_audit_log','actor_employee_id','integer'),('timeclock_audit_log','details','jsonb'),
     ('pay_period_approvals','pay_period_start','date'),('pay_period_approvals','pay_period_end','date'),

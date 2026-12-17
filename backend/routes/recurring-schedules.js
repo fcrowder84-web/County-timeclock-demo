@@ -1,4 +1,5 @@
 'use strict';
+const {writeAudit}=require('../lib/audit-log');
 const express = require('express');
 const {validateSchedule} = require('../lib/recurring-schedules');
 const {enumerateDays,selectedRevision} = require('../lib/recurring-generation-plan');
@@ -183,9 +184,8 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
         throw Object.assign(new Error('Existing work or leave requires a reviewed coverage acknowledgement'),{statusCode:409});
       const recorded=await client.query(`INSERT INTO recurring_coverage_acknowledgments(employee_id,work_date,actor_employee_id,facts,reason)
         VALUES($1,$2::date,$3,$4,$5) RETURNING id::text AS id`,[id,day,req.user.id,after.facts,reason]);
-      await client.query(`INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details)
-        VALUES($1,$2,'employee',$3,$4)`,[req.user.id,acknowledge?'recurring_coverage_acknowledged':'recurring_generation_suppressed',String(id),
-        {work_date:day,revision_id:before.revision_id,reason,ledger_id:reserved.rows[0]?.id||null,acknowledgment_id:recorded.rows[0].id,...totals,dst_uncertain:after.dst_uncertain}]);
+      await writeAudit(client,req.user.id,acknowledge?'recurring_coverage_acknowledged':'recurring_generation_suppressed','employee',id,
+        {work_date:day,revision_id:before.revision_id,reason,ledger_id:reserved.rows[0]?.id||null,acknowledgment_id:recorded.rows[0].id,...totals,dst_uncertain:after.dst_uncertain});
       await client.query('COMMIT');
       return res.status(201).json({work_date:day,disposition:after.disposition,acknowledged:true});
     }catch(err){if(client)await client.query('ROLLBACK').catch(()=>{});return fail(res,err);}
@@ -236,8 +236,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
         AND (recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR recurring_resolved_instant(clock_in,clock_in_instant)=$3::timestamptz)
         AND (recurring_resolved_instant(clock_out,clock_out_instant) IS NULL OR recurring_resolved_instant(clock_out,clock_out_instant)=$4::timestamptz) RETURNING id`,[entryId,id,ci,co]);
       if(!update.rows.length)throw Object.assign(new Error('Verified instants must match the saved Eastern times and any already-known endpoint, with clock-out later than clock-in'),{statusCode:409});
-      await client.query(`INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details)
-        VALUES($1,'resolve_ambiguous_punch','time_entry',$2,$3)`,[req.user.id,String(entryId),{employee_id:id,prior:row,clock_in_instant:ci,clock_out_instant:co,reason}]);
+      await writeAudit(client,req.user.id,'resolve_ambiguous_punch','time_entry',entryId,{employee_id:id,prior:row,clock_in_instant:ci,clock_out_instant:co,reason});
       await client.query('COMMIT');return res.json({message:'Verified punch instants saved'});
     }catch(err){if(client)await client.query('ROLLBACK').catch(()=>{});if(['23P01','23514'].includes(err.code))err.statusCode=409;return fail(res,err);}
     finally{if(client)client.release();}
@@ -287,8 +286,7 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id::text AS id`,
         [id,req.user.id,v.state,v.effective_date,v.end_date,v.days,v.clock_in,v.clock_out,v.lunch_minutes]);
       // Audit and revision are committed together. Never silently save unaudited changes.
-      await client.query(`INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details)
-        VALUES($1,$2,$3,$4,$5)`,[req.user.id,'recurring_schedule_revision','employee',String(id),{previous_revision_id:previous?.id||null,revision_id:inserted.rows[0].id,...v}]);
+      await writeAudit(client,req.user.id,'recurring_schedule_revision','employee',id,{previous_revision_id:previous?.id||null,revision_id:inserted.rows[0].id,...v});
       await client.query('COMMIT');
       return res.status(201).json({id:inserted.rows[0].id});
     }catch(err){if(client)await client.query('ROLLBACK').catch(()=>{});return fail(res,err);}

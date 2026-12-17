@@ -2,6 +2,7 @@
 
 const express = require('express');
 const {userHasPermission}=require('../lib/permissions');
+const {writeAudit}=require('../lib/audit-log');
 
 function parsePositiveInt(value, label) {
   const parsed = Number(value);
@@ -17,7 +18,6 @@ function createTeamStructureRouter({
   requireUser,
   requireAnyPermission,
   pool,
-  audit,
   canManageTeamStructure,
   userPermissionSet,
   lockedActor=null,
@@ -277,17 +277,16 @@ function createTeamStructureRouter({
                          assigned_by=EXCLUDED.assigned_by,assigned_at=NOW(),ended_at=NULL`,
           [supervisorEmployeeId, employeeId, departmentId, req.user.id],
         );
+        await writeAudit(client,req.user.id,'assign_supervisor','employee',employeeId,{
+          supervisor_employee_id:supervisorEmployeeId,department_id:departmentId,
+        });
         await client.query('COMMIT');
-        await audit(req.user.id, 'assign_supervisor', 'employee', employeeId, {
-          supervisor_employee_id: supervisorEmployeeId,
-          department_id: departmentId,
-        },client);
         return res.json({ message: 'Employee assigned to supervisor' });
       } catch (err) {
         if (client) await client.query('ROLLBACK').catch(() => {});
         if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
         console.error(err);
-        return res.status(400).json({ error: err.message || 'Assignment failed' });
+        return res.status(500).json({ error: 'Assignment could not be saved' });
       } finally {
         if (client) client.release();
       }
@@ -317,14 +316,14 @@ function createTeamStructureRouter({
             WHERE employee_id=$1 AND active=TRUE RETURNING id`,
           [employeeId],
         );
+        await writeAudit(client,req.user.id,'unassign_supervisor','employee',employeeId,{department_id:departmentId,removed_count:removed.rowCount});
         await client.query('COMMIT');
-        await audit(req.user.id, 'unassign_supervisor', 'employee', employeeId, { department_id: departmentId, removed_count: removed.rowCount },client);
         return res.json({ message: removed.rowCount?'Employee removed from supervisor':'No active assignment found', removed_count:removed.rowCount });
       } catch (err) {
         if(client)await client.query('ROLLBACK').catch(()=>{});
         if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
         console.error(err);
-        return res.status(400).json({ error: err.message || 'Unassign failed' });
+        return res.status(500).json({ error: 'Assignment could not be removed' });
       }finally{if(client)client.release();}
     },
   );

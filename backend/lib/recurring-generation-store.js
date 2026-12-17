@@ -1,4 +1,5 @@
 'use strict';
+const {writeAudit}=require('./audit-log');
 // Internal persistence helper. Only call in a transaction after revalidation
 // under the generation job's mutation locks. Never use a client-supplied plan.
 async function findGeneration(client,employeeId,day){
@@ -25,9 +26,8 @@ async function persistCandidate(client,{employeeId,plan}){
     entryIds.push(inserted.rows[0].id);
     await client.query('INSERT INTO recurring_generation_entries(generation_id,time_entry_id) VALUES($1,$2)',[id,inserted.rows[0].id]);
   }
-  await client.query(`INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details)
-    VALUES(NULL,'recurring_time_generated','employee',$1,$2)`,
-    [String(employeeId),{work_date:plan.work_date,revision_id:plan.revision_id,entry_ids:entryIds,scheduled_minutes:plan.planned_work_minutes,system_generated:true}]);
+  await writeAudit(client,null,'recurring_time_generated','employee',employeeId,
+    {work_date:plan.work_date,revision_id:plan.revision_id,entry_ids:entryIds,scheduled_minutes:plan.planned_work_minutes,system_generated:true});
   return {state:'generated',ledger_id:id,entry_ids:entryIds};
 }
 module.exports={findGeneration,persistCandidate};

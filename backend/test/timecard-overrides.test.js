@@ -75,7 +75,7 @@ function setup({ cap = 35, approval = null, openPunch = false, allowed = true } 
   assert.strictEqual(result.statusCode, 400);
   result = await app.call('/supervisor/override-employee-signoff', { employee_id: 2, reason: 'Employee unavailable' });
   assert.strictEqual(result.statusCode, 200);
-  assert(app.writes.some(write => write.sql.includes('timeclock_audit_log') && write.args[2].includes('Employee unavailable')));
+  assert(app.writes.some(write => write.sql.includes('timeclock_audit_log') && write.args[4].includes('Employee unavailable')));
 
   app = setup({ openPunch: true });
   result = await app.call('/supervisor/override-employee-signoff', { employee_id: 2, reason: 'Employee unavailable' });
