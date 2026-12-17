@@ -16,6 +16,8 @@ const {createLeaveRouter}=require('../routes/leave');
 const {createPayrollRouter,finalizationState}=require('../routes/payroll');
 const {createEmployeeRouter}=require('../routes/employee');
 const {createSupervisorRouter}=require('../routes/supervisor');
+const {createTeamStructureRouter}=require('../routes/team-structure');
+const {canManageTeamStructureScope}=require('../lib/team-scope');
 const {installTimecardOverrides}=require('../routes/timecard-overrides');
 const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
 const express=require('express');
@@ -544,6 +546,27 @@ async function main(){
       await Promise.race([authorized,pending.then(()=>{throw Error('Returned before actor scope barrier '+JSON.stringify(rejected.body));})]);
       try{await owner.query(change);}finally{resume();}
       await pending;assert.equal(rejected.statusCode,403,JSON.stringify(rejected.body));
+    }
+    // Revoking just the assignment tick after the initial authorization
+    // cannot be masked by the remaining lunch-settings permission.
+    const realLockedActor=vm.runInNewContext('async function isAssignedEmployee('+authzSource+';lockedActor',{pool:liveApp,...require('../lib/permissions')});
+    const assignmentPermissions=['manage_supervisor_assignments','manage_employee_lunch_settings'];
+    for(const action of ['assign','unassign']){
+      await owner.query("UPDATE employees SET role='timeclock_manager',department_id=10,portal_permissions=$1::jsonb WHERE id=24",[JSON.stringify(assignmentPermissions)]);
+      let entered,resume;const authorized=new Promise(r=>entered=r),release=new Promise(r=>resume=r);let paused=false;
+      const team=createTeamStructureRouter({...shared,lockedActor:realLockedActor,canManageTeamStructure:async(user,dept)=>{
+        const allowed=canManageTeamStructureScope(user,dept);
+        if(!paused){assert(allowed);paused=true;entered();await release;}
+        return allowed;
+      }});
+      const before=(await owner.query('SELECT * FROM supervisor_employee_assignments WHERE employee_id=9 ORDER BY id')).rows;
+      const rejected=makeRes();
+      const pending=route(team,'post','/supervisor/team-structure/'+action)({user:{id:24,role:'timeclock_manager',department_id:10,permissions:assignmentPermissions},body:{employee_id:9,supervisor_employee_id:25,department_id:10}},rejected);
+      await Promise.race([authorized,pending.then(()=>{throw Error('Returned before assignment authorization barrier');})]);
+      try{await owner.query("UPDATE employees SET portal_permissions=$1::jsonb WHERE id=24",[JSON.stringify(["manage_employee_lunch_settings"])]);}finally{resume();}
+      await pending;
+      assert.equal(rejected.statusCode,403,JSON.stringify(rejected.body));
+      assert.deepEqual((await owner.query('SELECT * FROM supervisor_employee_assignments WHERE employee_id=9 ORDER BY id')).rows,before);
     }
     // A transferred employee cannot retain an active cross-department assignment.
     await owner.query("UPDATE supervisor_employee_assignments SET active=true,ended_at=NULL WHERE supervisor_employee_id=25 AND employee_id=9");

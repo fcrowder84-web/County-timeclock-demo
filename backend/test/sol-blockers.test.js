@@ -147,7 +147,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
         const q=compact(sql);
         if(['BEGIN','ROLLBACK'].includes(q)) return {rows:[]};
         if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
-        if(q.startsWith('SELECT * FROM time_change_requests')) return {rows:[{
+        if(q.includes('FROM time_change_requests WHERE id=$1')) return {rows:[{
           id:7,employee_id:8,time_entry_id:null,status:'pending',
           requested_clock_in:'2026-09-15 08:00:00',
           requested_clock_out:'2026-09-15 17:00:00',
@@ -194,7 +194,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
         const q=compact(sql);
         if(['BEGIN','ROLLBACK'].includes(q)) return {rows:[]};
         if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
-        if(q.startsWith('SELECT * FROM time_change_requests')) return {rows:[{
+        if(q.includes('FROM time_change_requests WHERE id=$1')) return {rows:[{
           id:9,employee_id:8,time_entry_id:null,status:'pending',
           requested_clock_in:'2026-09-15 08:00:00',requested_clock_out:null,
           employee_reason:'Missed in',
