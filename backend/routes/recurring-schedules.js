@@ -4,7 +4,8 @@ const express = require('express');
 const {validateSchedule} = require('../lib/recurring-schedules');
 const {enumerateDays,selectedRevision} = require('../lib/recurring-generation-plan');
 const {projection,loadDayPlan} = require('../lib/recurring-generation-context');
-const {recurringReviewDaysByEmployee,loadCoverageRows,coverageTotals,coverageNeedsReview}=require('../lib/recurring-generation-conflicts');
+const {loadCoverageRows,coverageTotals,coverageNeedsReview}=require('../lib/recurring-generation-conflicts');
+const {reviewRowsInRange,reviewHistoryPage,legacyReviewRows}=require('../lib/recurring-review-history');
 const {generationEnabled} = require('../lib/recurring-generation-job');
 
 function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,canAccessEmployee}) {
@@ -72,31 +73,12 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
       const id=employeeId(req.params.employeeId);
       const rows=await scopedRead(req.user,async db=>{
       await requireScope(req.user,id,db);
-      const result=await db.query(`SELECT to_char(q.work_date,'YYYY-MM-DD') AS work_date,q.state,q.reason,q.first_attempt_at,q.last_attempt_at
-        FROM recurring_generation_reviews q
-        WHERE q.employee_id=$1 AND q.state IN ('review','blocked','retry','error')
-        AND NOT EXISTS(SELECT 1 FROM recurring_generation_days g WHERE g.employee_id=q.employee_id AND g.work_date=q.work_date)
-        UNION ALL SELECT to_char(g.work_date,'YYYY-MM-DD'),'review','coverage_changed',g.created_at,g.created_at
-        FROM recurring_generation_days g WHERE g.employee_id=$1
-        ORDER BY work_date DESC`,[id]);
-      const requested=req.query?.start||req.query?.end;
-      if(requested)enumerateDays(req.query.start,req.query.end,31);
-      const recent=requested?{start:req.query.start,end:req.query.end}:(await db.query(`SELECT to_char((now() AT TIME ZONE 'America/New_York')::date-31,'YYYY-MM-DD') AS start,
-        to_char((now() AT TIME ZONE 'America/New_York')::date-1,'YYYY-MM-DD') AS end`)).rows[0];
-      const rowsByDay=new Map(result.rows.filter(r=>!requested||(r.work_date>=recent.start&&r.work_date<=recent.end)).map(r=>[r.work_date,r]));
-      const recentDates=await recurringReviewDaysByEmployee(db,[id],{pay_period_start:recent.start,pay_period_end:recent.end},{includeFuture:false});
-      for(const day of recentDates.get(id)||[])if(!rowsByDay.has(day))rowsByDay.set(day,{work_date:day,state:'review',reason:'missing_or_unverified_coverage',first_attempt_at:null,last_attempt_at:null});
-      const older=requested?[]:result.rows.filter(r=>r.work_date<recent.start);
-      const olderDates=older.map(r=>r.work_date);
-      const oldMissing=new Set();
-      // Query only bounded chunks of historical dates, not a multi-year date series.
-      for(let i=0;i<olderDates.length;i+=31){
-        const dates=olderDates.slice(i,i+31);
-        const action=await recurringReviewDaysByEmployee(db,[id],{pay_period_start:dates.at(-1),pay_period_end:dates[0]},{dates,includeFuture:false});
-        for(const day of action.get(id)||[])oldMissing.add(day);
+      if(req.query?.history==='1'){
+        if(req.query.start!==undefined||req.query.end!==undefined)throw Object.assign(new Error('Select history or a date range, not both'),{statusCode:400});
+        return reviewHistoryPage(db,id,req.query.before??null);
       }
-      const missing=new Set([...(recentDates.get(id)||[]),...oldMissing]);
-      return [...rowsByDay.values()].filter(r=>missing.has(r.work_date)).sort((a,b)=>b.work_date.localeCompare(a.work_date));
+      if(req.query?.start!==undefined||req.query?.end!==undefined)return reviewRowsInRange(db,id,req.query.start,req.query.end);
+      return legacyReviewRows(db,id);
       });
       return res.json(rows);
     }catch(err){return fail(res,err);}

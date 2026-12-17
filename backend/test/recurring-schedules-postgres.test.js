@@ -240,6 +240,30 @@ async function main(){
     assert.equal(timeline.data.latest_revision_ids[3],earlier.data.id);
     const pending=timeline.data.revisions.filter(r=>r.employee_id===3&&r.timeline==='pending');
     assert.deepEqual(pending.map(r=>r.id),[earlier.data.id,later.data.id]);
+    // Discover an inactive employee's old, never-attempted scheduled dates
+    // through bounded read-only pages; no worker or preexisting queue rows.
+    await owner.query(`INSERT INTO employees(id,department_id,first_name,last_name,active,is_active,access_removed_at)
+      VALUES(90,20,'Historical','Employee',false,false,'2026-02-10T12:00:00-05:00');
+      INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+      VALUES(90,1,'active','2026-01-01','2026-02-10',ARRAY[1,2,3,4,5]::smallint[],'08:00','16:00',0);`);
+    assert((await call()).data.employees.some(e=>e.id===90&&!e.active),'Inactive scheduled employee must remain selectable');
+    assert.equal((await call('/90/review?history=1','scoped')).status,403);
+    assert.equal((await call('/90/review?history=1&before=2026-02-30')).status,400);
+    const historyPage=await call('/90/review?history=1');
+    assert.equal(historyPage.status,200,JSON.stringify(historyPage.data));
+    assert.deepEqual(historyPage.data.range,{start:'2026-01-11',end:'2026-02-10'});
+    assert.equal(historyPage.data.next_before,'2026-01-11');
+    assert(historyPage.data.rows.some(r=>r.work_date==='2026-02-09'&&r.first_attempt_at===null));
+    const olderPage=await call('/90/review?history=1&before='+historyPage.data.next_before);
+    assert.equal(olderPage.status,200,JSON.stringify(olderPage.data));
+    assert.deepEqual(olderPage.data.range,{start:'2026-01-01',end:'2026-01-10'});
+    assert.equal(olderPage.data.next_before,null);
+    assert(olderPage.data.rows.some(r=>r.work_date==='2026-01-02'&&r.first_attempt_at===null));
+    assert(!(new Set(historyPage.data.rows.map(r=>r.work_date))).has(olderPage.data.rows[0].work_date));
+    const exactHistory=await call('/90/review?start=2026-01-02&end=2026-01-02');
+    assert.deepEqual(exactHistory.data.map(r=>r.work_date),['2026-01-02']);
+    assert.equal((await owner.query('SELECT count(*)::int n FROM recurring_generation_reviews WHERE employee_id=90')).rows[0].n,0);
+    assert.equal((await owner.query('SELECT count(*)::int n FROM time_entries WHERE employee_id=90')).rows[0].n,0);
     console.log('Recurring schedules PostgreSQL integration tests: PASS');
   }finally{if(server)await new Promise(resolve=>server.close(resolve));if(appPool)await appPool.end();await owner.end();}
 }

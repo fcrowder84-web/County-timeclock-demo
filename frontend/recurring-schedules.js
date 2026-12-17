@@ -3,6 +3,7 @@
 const $=id=>document.getElementById(id);
 const names=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
 let employees=[], revisions=[], latestRevisionIds={}, editingRevisionId=null, today='', saving=false;
+let reviewRequestId=0,nextReviewBefore=null;
 const api=async(path,opts={})=>{
   const r=await fetch('/api/admin/recurring-schedules'+path,{...opts,headers:{Authorization:'Bearer '+localStorage.getItem('timeclock_token'),'Content-Type':'application/json'}});
   const d=await r.json().catch(()=>({}));
@@ -36,7 +37,7 @@ function edit(revisionId=null){
  $('effective').min=tomorrow();$('effective').value=r&&r.effective_date>today?r.effective_date:tomorrow();
  $('endDate').value=r?.end_date&&r.end_date>today?r.end_date:'';
  for(const el of $('days').querySelectorAll('input'))el.checked=(r?.days||[1,2,3,4,5]).includes(Number(el.value));
- $('historyPanel').hidden=true;$('generationResults').replaceChildren();$('reviewQueue').replaceChildren();preview();buttons();
+ $('historyPanel').hidden=true;$('generationResults').replaceChildren();$('reviewQueue').replaceChildren();$('reviewRange').textContent='';nextReviewBefore=null;reviewRequestId++;$('olderReview').disabled=true;preview();buttons();
 }
 function describe(r){return r.state+' · '+r.effective_date+(r.end_date?' to '+r.end_date:'')+' · '+r.days.map(d=>names[d-1]).join(', ')+' · '+r.clock_in+'–'+r.clock_out+' · lunch '+r.lunch_minutes+' min';}
 async function load(select){
@@ -85,6 +86,7 @@ $('showHistory').onclick=async()=>{try{
 }catch(e){status(e.message,true);}};
 const reasonLabels={
  coverage_changed:'Current generated/skipped coverage requires review',
+ missing_or_unverified_coverage:'Missing or unverified workday coverage',
  intentionally_suppressed:'Intentionally skipped — no automatic generation',already_processed:'Previously generated — no regeneration',no_active_schedule:'No active schedule',not_scheduled:'Not a scheduled workday',inactive_employee:'Employee inactive',employment_gap_or_boundary:'Employment gap or transition day — review required',
  day_not_complete:'Day has not ended',timecard_locked:'Timecard signed, approved or finalized',
  existing_or_voided_entry:'Existing or previously voided entry',pending_request:'Pending correction or lunch request',
@@ -130,17 +132,28 @@ $('acknowledgeDay').onclick=async()=>{
   $('skipReason').value='';$('generationResults').replaceChildren();status('Current coverage acknowledged. No punches changed.');
  }catch(e){status(e.message,true);}finally{$('acknowledgeDay').disabled=false;}
 };
-$('loadReview').onclick=async()=>{
+async function loadReview({history=true,before=null}={}){
  const id=$('employee').value;
  if(!id)return;
+ const requestId=++reviewRequestId;
+ $('olderReview').disabled=true;nextReviewBefore=null;
+ $('reviewQueue').replaceChildren();$('reviewRange').textContent='Loading review dates…';
  try{
-  const rows=await api('/'+encodeURIComponent(id)+'/review?'+new URLSearchParams({start:$('previewStart').value,end:$('previewEnd').value}));
-  if($('employee').value!==id)return;
-  $('reviewQueue').replaceChildren();
+  const query=history?{history:'1',...(before?{before}:{})}:{start:$('previewStart').value,end:$('previewEnd').value};
+  const data=await api('/'+encodeURIComponent(id)+'/review?'+new URLSearchParams(query));
+  if(requestId!==reviewRequestId||$('employee').value!==id)return;
+  const rows=history?data.rows:data,range=history?data.range:{start:query.start,end:query.end};
+  nextReviewBefore=history?data.next_before:null;
+  $('olderReview').disabled=!nextReviewBefore;
+  $('reviewRange').textContent=range?'Showing '+range.start+' through '+range.end+
+    (nextReviewBefore?' — older dates are available.':history?' — end of known history.':''):'No completed schedule or unresolved punch history.';
   for(const row of rows){const li=document.createElement('li');li.textContent=row.work_date+' · '+row.state+' · '+(reasonLabels[row.reason]||row.reason);$('reviewQueue').append(li);}
-  if(!rows.length)$('reviewQueue').textContent='No unresolved generation dates.';
- }catch(e){status(e.message,true);}
-};
+  if(!rows.length)$('reviewQueue').textContent='No unresolved dates in this range.';
+ }catch(e){if(requestId===reviewRequestId){$('reviewRange').textContent='Unable to review dates.';status(e.message,true);}}
+}
+$('loadReview').onclick=()=>loadReview();
+$('loadReviewRange').onclick=()=>loadReview({history:false});
+$('olderReview').onclick=()=>{if(nextReviewBefore)loadReview({before:nextReviewBefore});};
 $('loadTimestamps').onclick=async()=>{
  const id=$('employee').value;
  try{
