@@ -17,14 +17,14 @@ BEGIN
     IF to_regclass('public.'||t) IS NULL THEN RAISE EXCEPTION 'Missing table: %',t; END IF;
     IF NOT has_table_privilege('timeclock_app','public.'||t,'SELECT') THEN RAISE EXCEPTION 'App role cannot read %',t; END IF;
   END LOOP;
-  FOREACH t IN ARRAY ARRAY['employees','department_heads','supervisor_employee_assignments'] LOOP
+  FOREACH t IN ARRAY ARRAY['employees','department_heads','supervisor_employee_assignments','pay_period_approvals'] LOOP
     IF NOT has_table_privilege('timeclock_app','public.'||t,'UPDATE') THEN RAISE EXCEPTION 'App role cannot acquire row lock on %',t; END IF;
   END LOOP;
-  FOREACH t IN ARRAY ARRAY['time_entries','time_change_requests','supervisor_employee_assignments','timeclock_audit_log','time_entry_audit'] LOOP
+  FOREACH t IN ARRAY ARRAY['time_entries','time_change_requests','supervisor_employee_assignments','timeclock_audit_log','time_entry_audit','pay_period_approvals'] LOOP
     IF NOT has_table_privilege('timeclock_app','public.'||t,'INSERT') THEN RAISE EXCEPTION 'App role cannot insert into %',t; END IF;
   END LOOP;
   IF NOT has_table_privilege('timeclock_app','public.time_change_requests','UPDATE') THEN RAISE EXCEPTION 'App role cannot update correction requests'; END IF;
-  FOREACH t IN ARRAY ARRAY['time_entries_id_seq','time_change_requests_id_seq','supervisor_employee_assignments_id_seq','timeclock_audit_log_id_seq','time_entry_audit_id_seq'] LOOP
+  FOREACH t IN ARRAY ARRAY['pay_period_approvals_id_seq','time_entries_id_seq','time_change_requests_id_seq','supervisor_employee_assignments_id_seq','timeclock_audit_log_id_seq','time_entry_audit_id_seq'] LOOP
     IF NOT has_sequence_privilege('timeclock_app','public.'||t,'USAGE') THEN RAISE EXCEPTION 'App role cannot allocate IDs on %',t; END IF;
   END LOOP;
   IF NOT has_table_privilege('timeclock_app','public.time_entries','UPDATE') THEN RAISE EXCEPTION 'App role cannot correct punches'; END IF;

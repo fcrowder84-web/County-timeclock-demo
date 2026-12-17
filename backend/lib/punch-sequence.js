@@ -1,5 +1,6 @@
 'use strict';
 
+const {writePunchAudit}=require('./punch-audit');
 const {parsePunchEvent,parsePunchTimestamp,retained,wallInput,WALL_COLUMNS,assertSameDayEntries,resolveEndpoint}=require('./punch-timestamps');
 function eventPair(events,i) {
   return {clock_in:events[i].timestamp,clock_out:events[i+1]?.timestamp||null,
@@ -97,13 +98,7 @@ async function insertPunchIntoSequence({
     const changed = changedPair(oldRow,next);
     if (!changed) continue;
 
-    await client.query(
-      `INSERT INTO time_entry_audit(
-         time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,
-         new_clock_in,new_clock_out,reason
-       ) VALUES($1,$2,$3,$4,$5,$6,$7)`,
-      [oldRow.id, actorEmployeeId, oldRow.clock_in, oldRow.clock_out, next.clock_in, next.clock_out, reason],
-    );
+    await writePunchAudit(client,oldRow.id,actorEmployeeId,oldRow,next,reason);
     await client.query(
       `UPDATE time_entries
           SET clock_in=$1,
@@ -123,13 +118,7 @@ async function insertPunchIntoSequence({
        RETURNING *`,
       [employeeId, next.clock_in, next.clock_out, reason,next.clock_in_instant,next.clock_out_instant],
     );
-    await client.query(
-      `INSERT INTO time_entry_audit(
-         time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,
-         new_clock_in,new_clock_out,reason
-       ) VALUES($1,$2,NULL,NULL,$3,$4,$5)`,
-      [inserted.rows[0].id, actorEmployeeId, next.clock_in, next.clock_out, reason],
-    );
+    await writePunchAudit(client,inserted.rows[0].id,actorEmployeeId,null,next,reason);
   }
 
   const rebuilt = await client.query(
@@ -183,10 +172,7 @@ async function removePunchFromSequence({ client, employeeId, timeEntryId, punchK
   // with the one-open-punch unique index during the transaction.
   for(let i=desired.length;i<entries.length;i+=1){
     const oldRow=entries[i];
-    await client.query(
-      `INSERT INTO time_entry_audit(time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,new_clock_in,new_clock_out,reason) VALUES($1,$2,$3,$4,NULL,NULL,$5)`,
-      [oldRow.id,actorEmployeeId,oldRow.clock_in,oldRow.clock_out,reason],
-    );
+    await writePunchAudit(client,oldRow.id,actorEmployeeId,oldRow,null,reason);
     await client.query(
       `UPDATE time_entries SET deleted_at=NOW(),deleted_by_employee_id=$2,deletion_reason=$3 WHERE id=$1 AND deleted_at IS NULL`,
       [oldRow.id,actorEmployeeId,reason],
@@ -196,10 +182,7 @@ async function removePunchFromSequence({ client, employeeId, timeEntryId, punchK
     const oldRow=entries[i],next=desired[i];
     const changed=changedPair(oldRow,next);
     if(!changed) continue;
-    await client.query(
-      `INSERT INTO time_entry_audit(time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,new_clock_in,new_clock_out,reason) VALUES($1,$2,$3,$4,$5,$6,$7)`,
-      [oldRow.id,actorEmployeeId,oldRow.clock_in,oldRow.clock_out,next.clock_in,next.clock_out,reason],
-    );
+    await writePunchAudit(client,oldRow.id,actorEmployeeId,oldRow,next,reason);
     await client.query(
       `UPDATE time_entries SET clock_in=$1,clock_out=$2,clock_in_instant=$4,clock_out_instant=$5,status=CASE WHEN $2::timestamp IS NULL THEN 'open' ELSE 'closed' END WHERE id=$3 AND deleted_at IS NULL`,
       [next.clock_in,next.clock_out,oldRow.id,next.clock_in_instant,next.clock_out_instant],
@@ -220,8 +203,8 @@ async function replaceDayPunchSequence({ client, employeeId, workDate, punches, 
   const old=(await client.query(`SELECT ${WALL_COLUMNS} FROM time_entries WHERE employee_id=$1 AND deleted_at IS NULL AND clock_in::date=$2::date ORDER BY recurring_resolved_instant(clock_in,clock_in_instant),id FOR UPDATE`,[employeeId,workDate])).rows;
   assertSameDayEntries(old,workDate);
   if(old.length){const pending=await client.query(`SELECT id FROM time_change_requests WHERE employee_id=$1 AND status='pending' AND time_entry_id=ANY($2::int[]) LIMIT 1`,[employeeId,old.map(r=>Number(r.id))]);if(pending.rows.length){const e=new Error('Resolve pending punch corrections on this date before editing the day');e.statusCode=409;throw e;}}
-  for(const row of old){await client.query(`INSERT INTO time_entry_audit(time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,new_clock_in,new_clock_out,reason) VALUES($1,$2,$3,$4,NULL,NULL,$5)`,[row.id,actorEmployeeId,row.clock_in,row.clock_out,reason]);await client.query(`UPDATE time_entries SET deleted_at=NOW(),deleted_by_employee_id=$2,deletion_reason=$3 WHERE id=$1 AND deleted_at IS NULL`,[row.id,actorEmployeeId,reason]);}
-  const created=[];for(let i=0;i<events.length;i+=2){const pair=eventPair(events,i),ci=pair.clock_in,co=pair.clock_out;const row=(await client.query(`INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status,clock_in_instant,clock_out_instant) VALUES($1,$2,$3,$4,CASE WHEN $3::timestamp IS NULL THEN 'open' ELSE 'closed' END,$5,$6) RETURNING *`,[employeeId,ci,co,reason,pair.clock_in_instant,pair.clock_out_instant])).rows[0];created.push(row);await client.query(`INSERT INTO time_entry_audit(time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,new_clock_in,new_clock_out,reason) VALUES($1,$2,NULL,NULL,$3,$4,$5)`,[row.id,actorEmployeeId,row.clock_in,row.clock_out,reason]);}
+  for(const row of old){await writePunchAudit(client,row.id,actorEmployeeId,row,null,reason);await client.query(`UPDATE time_entries SET deleted_at=NOW(),deleted_by_employee_id=$2,deletion_reason=$3 WHERE id=$1 AND deleted_at IS NULL`,[row.id,actorEmployeeId,reason]);}
+  const created=[];for(let i=0;i<events.length;i+=2){const pair=eventPair(events,i),ci=pair.clock_in,co=pair.clock_out;const row=(await client.query(`INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status,clock_in_instant,clock_out_instant) VALUES($1,$2,$3,$4,CASE WHEN $3::timestamp IS NULL THEN 'open' ELSE 'closed' END,$5,$6) RETURNING *`,[employeeId,ci,co,reason,pair.clock_in_instant,pair.clock_out_instant])).rows[0];created.push(row);await writePunchAudit(client,row.id,actorEmployeeId,null,pair,reason);}
   return {entries:created,punch_count:events.length};
 }
 

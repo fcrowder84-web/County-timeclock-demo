@@ -133,6 +133,11 @@ ALTER TABLE time_change_requests ADD COLUMN requested_clock_in_instant timestamp
   ADD CONSTRAINT recurring_request_instants_match_wall CHECK (
     (requested_clock_in_instant IS NULL OR (requested_clock_in IS NOT NULL AND requested_clock_in_instant AT TIME ZONE 'America/New_York'=requested_clock_in))
     AND (requested_clock_out_instant IS NULL OR (requested_clock_out IS NOT NULL AND requested_clock_out_instant AT TIME ZONE 'America/New_York'=requested_clock_out)));
+-- Historical audit rows remain unchanged when their actual occurrence is unknown.
+ALTER TABLE time_entry_audit ADD COLUMN old_clock_in_instant timestamptz,
+  ADD COLUMN old_clock_out_instant timestamptz,
+  ADD COLUMN new_clock_in_instant timestamptz,
+  ADD COLUMN new_clock_out_instant timestamptz;
 CREATE FUNCTION recurring_resolved_instant(wall timestamp,verified timestamptz)
 RETURNS timestamptz LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $instant$
   SELECT CASE WHEN wall IS NULL THEN NULL
@@ -253,15 +258,15 @@ CREATE FUNCTION recurring_schema_signature() RETURNS text LANGUAGE sql STABLE SE
 SELECT md5(jsonb_build_object(
     'relations',(SELECT jsonb_agg(jsonb_build_array(c.relname,c.relkind,c.relacl::text) ORDER BY c.relname)
       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests'))),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests','time_entry_audit'))),
     'columns',(SELECT jsonb_agg(jsonb_build_array(c.relname,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,
       pg_get_expr(d.adbin,d.adrelid)) ORDER BY c.relname,a.attnum)
       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
       LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
-      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests')) AND a.attnum>0 AND NOT a.attisdropped),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests','time_entry_audit')) AND a.attnum>0 AND NOT a.attisdropped),
     'constraints',(SELECT jsonb_agg(jsonb_build_array(c.relname,k.conname,pg_get_constraintdef(k.oid)) ORDER BY c.relname,k.conname)
       FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests'))),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests','time_entry_audit'))),
     'indexes',(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes WHERE schemaname='public' AND tablename LIKE 'recurring_%'),
     'triggers',(SELECT jsonb_agg(jsonb_build_array(tgname,pg_get_triggerdef(oid),tgenabled) ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'recurring_%'),
     'functions',(SELECT jsonb_agg(jsonb_build_array(proname,pg_get_functiondef(p.oid),proacl::text) ORDER BY proname) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND proname LIKE 'recurring_%')
@@ -278,6 +283,14 @@ CREATE FUNCTION recurring_schema_ready() RETURNS boolean LANGUAGE sql STABLE SET
    AND (has_table_privilege(current_user,'public.recurring_employment_gaps','SELECT'))
    AND (has_table_privilege(current_user,'public.recurring_schedule_revisions','SELECT') AND has_table_privilege(current_user,'public.recurring_schedule_revisions','INSERT'))
    AND (has_table_privilege(current_user,'public.recurring_generation_reviews','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_reviews','INSERT') AND has_table_privilege(current_user,'public.recurring_generation_reviews','UPDATE'))
+   AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['employees','pay_period_approvals','time_entries','leave_entries','time_change_requests',
+      'forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers','weekly_hours_cap_history','weekly_cap_extra_hours','settings',
+      'timeclock_audit_log','time_entry_audit','department_heads','supervisor_employee_assignments']) AS required(name)
+      WHERE NOT has_table_privilege(current_user,'public.'||required.name,'SELECT'))
+   AND has_table_privilege(current_user,'public.pay_period_approvals','SELECT')
+   AND has_table_privilege(current_user,'public.pay_period_approvals','INSERT')
+   AND has_table_privilege(current_user,'public.pay_period_approvals','UPDATE')
+   AND has_sequence_privilege(current_user,'public.pay_period_approvals_id_seq','USAGE')
    AND has_table_privilege(current_user,'public.employees','SELECT') AND has_table_privilege(current_user,'public.employees','UPDATE')
    AND has_table_privilege(current_user,'public.time_change_requests','SELECT') AND has_table_privilege(current_user,'public.time_change_requests','INSERT') AND has_table_privilege(current_user,'public.time_change_requests','UPDATE')
    AND has_table_privilege(current_user,'public.department_heads','SELECT') AND has_table_privilege(current_user,'public.department_heads','UPDATE')

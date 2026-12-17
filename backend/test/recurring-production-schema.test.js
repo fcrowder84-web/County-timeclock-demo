@@ -105,6 +105,16 @@ async function main(){
       assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
     }
     await rejectPrivilegeDrift('REVOKE UPDATE ON employees FROM timeclock_app','GRANT UPDATE ON employees TO timeclock_app',/row lock on employees/);
+    await rejectPrivilegeDrift('REVOKE UPDATE ON pay_period_approvals FROM timeclock_app','GRANT UPDATE ON pay_period_approvals TO timeclock_app',/row lock on pay_period_approvals/);
+    await rejectPrivilegeDrift('REVOKE INSERT ON pay_period_approvals FROM timeclock_app','GRANT INSERT ON pay_period_approvals TO timeclock_app',/cannot insert into pay_period_approvals/);
+    await rejectPrivilegeDrift('REVOKE USAGE ON SEQUENCE pay_period_approvals_id_seq FROM timeclock_app','GRANT USAGE ON SEQUENCE pay_period_approvals_id_seq TO timeclock_app',/allocate IDs on pay_period_approvals_id_seq/);
+    const approvalTx=await app.connect();
+    try{
+      await approvalTx.query('BEGIN');
+      const row=(await approvalTx.query("INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status) VALUES(3,'2026-12-14','2026-12-27','open') RETURNING id")).rows[0];
+      await approvalTx.query('SELECT id FROM pay_period_approvals WHERE id=$1 FOR UPDATE',[row.id]);
+      await approvalTx.query("UPDATE pay_period_approvals SET status='employee_submitted' WHERE id=$1",[row.id]);
+    }finally{await approvalTx.query('ROLLBACK');approvalTx.release();}
     await rejectPrivilegeDrift('REVOKE INSERT ON supervisor_employee_assignments FROM timeclock_app','GRANT INSERT ON supervisor_employee_assignments TO timeclock_app',/cannot insert into supervisor_employee_assignments/);
     await rejectPrivilegeDrift('REVOKE USAGE ON SEQUENCE supervisor_employee_assignments_id_seq FROM timeclock_app','GRANT USAGE ON SEQUENCE supervisor_employee_assignments_id_seq TO timeclock_app',/allocate IDs on supervisor_employee_assignments_id_seq/);
     await rejectPrivilegeDrift('CREATE ROLE column_audit_drift; GRANT UPDATE(reason) ON time_entry_audit TO column_audit_drift; GRANT column_audit_drift TO timeclock_app',
@@ -815,9 +825,9 @@ async function main(){
     // Ordinary correction routes must preserve verified endpoints after request
     // storage and approval (no recurring schedule required).
     await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES
-      (26,'Test','Linked correction',10),(27,'Test','Independent request',10),(28,'Test','Overnight',10);
+      (26,'Test','Linked correction',10),(27,'Test','Independent request',10),(28,'Test','Overnight',10),(29,'Test','Multiple requests',10);
       INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source)
-        SELECT id,'2026-10-19',NULL,'synthetic-test' FROM employees WHERE id IN (26,27,28);
+        SELECT id,'2026-10-19',NULL,'synthetic-test' FROM employees WHERE id IN (26,27,28,29);
       INSERT INTO time_entries(employee_id,clock_in,clock_out,clock_in_instant,clock_out_instant,status) VALUES
         (26,'2026-11-01 01:45','2026-11-01 02:15','2026-11-01 05:45Z','2026-11-01 07:15Z','closed'),
         (28,'2026-10-31 23:00','2026-11-01 01:00','2026-11-01 03:00Z','2026-11-01 05:00Z','closed');`);
@@ -854,6 +864,29 @@ async function main(){
     const paired=await callCorrection(testEmployee,'/supervisor/approve-single-punch',manager,{request_id:singleId});
     assert.equal(paired.statusCode,200,JSON.stringify(paired.body));
     assert.equal((await loadExtraHoursSummary(app,27,past)).summary.period.total_worked_hours,1);
+    // Multiple candidates are ranked by actual time but never implicitly approved.
+    const ids=[];
+    for(const value of ['01:20-05:00','01:21-04:00','01:40-05:00']){
+      const r=await callCorrection(testEmployee,'/employee/request-time-change',{id:29},{requested_punch:'2026-11-01 '+value,employee_reason:'Independent event'});
+      assert.equal(r.statusCode,200,JSON.stringify(r.body));ids.push(r.body.request_id);
+    }
+    const choose=await callCorrection(testEmployee,'/supervisor/approve-single-punch',manager,{request_id:ids[0]});
+    assert.equal(choose.statusCode,409,JSON.stringify(choose.body));
+    assert.equal(choose.body.code,'COMPANION_SELECTION_REQUIRED');
+    assert.deepEqual(choose.body.candidates.map(c=>[c.request_id,c.distance_minutes]),[[ids[2],20],[ids[1],59]]);
+    assert.equal((await owner.query("SELECT count(*)::int n FROM time_entries WHERE employee_id=29")).rows[0].n,0);
+    const selected=await Promise.all([1,2].map(()=>callCorrection(testEmployee,'/supervisor/approve-single-punch',manager,{request_id:ids[0],companion_request_id:ids[2]})));
+    assert.deepEqual(selected.map(r=>r.statusCode).sort(),[200,409]);
+    assert.equal((await owner.query("SELECT status FROM time_change_requests WHERE id=$1",[ids[1]])).rows[0].status,'pending');
+    assert.equal((await owner.query("SELECT extract(epoch FROM clock_out_instant-clock_in_instant)::int AS seconds FROM time_entries WHERE employee_id=29")).rows[0].seconds,1200);
+    const extend=await callCorrection(testSupervisor,'/supervisor/edit-time-entry',manager,{time_entry_id:linkedId,new_clock_in:'2026-11-01 01:45-04:00',new_clock_out:'2026-11-01 02:30-05:00',reason:'Extend for offset audit'});
+    assert.equal(extend.statusCode,200,JSON.stringify(extend.body));
+    const corrected=await callCorrection(testSupervisor,'/supervisor/edit-time-entry',manager,{time_entry_id:linkedId,new_clock_in:'2026-11-01 01:45-05:00',new_clock_out:'2026-11-01 02:30-05:00',reason:'Offset-only audit'});
+    assert.equal(corrected.statusCode,200,JSON.stringify(corrected.body));
+    const offsetAudit=(await owner.query("SELECT old_clock_in=new_clock_in AS same_wall,old_clock_in_instant,new_clock_in_instant FROM time_entry_audit WHERE reason='Offset-only audit'")).rows[0];
+    assert.equal(offsetAudit.same_wall,true);
+    assert.equal(offsetAudit.new_clock_in_instant-offsetAudit.old_clock_in_instant,3600000);
+    assert.equal((await loadExtraHoursSummary(app,26,past)).summary.period.total_worked_hours,0.75);
     const overnight=await callCorrection(testEmployee,'/supervisor/replace-day-punches',manager,{employee_id:28,work_date:'2026-10-31',punches:['2026-10-31 01:00','2026-10-31 23:00'],reason:'Unsafe day editor'});
     assert.equal(overnight.statusCode,409,JSON.stringify(overnight.body));
     assert.match(overnight.body.error,/overnight/i);

@@ -16,6 +16,7 @@ COPY logs.html /usr/share/nginx/html/logs.html
 COPY --chmod=0644 settings.html /usr/share/nginx/html/settings.html
 COPY --chmod=0644 recurring-timecards.html /usr/share/nginx/html/recurring-timecards.html
 COPY --chmod=0644 recurring-schedules.js /usr/share/nginx/html/recurring-schedules.js
+COPY punch-ui.js /usr/share/nginx/html/punch-ui.js
 COPY timecard-summary-ui.js /usr/share/nginx/html/timecard-summary-ui.js
 COPY timecard.html /usr/share/nginx/html/timecard.html
 COPY timecard.css /usr/share/nginx/html/timecard.css

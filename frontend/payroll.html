@@ -333,7 +333,8 @@
         </div>
     </div>
 
-    <script src="/timecard-summary-ui.js"></script>
+    <script src="/punch-ui.js?v=20261217-1"></script>
+    <script src="/timecard-summary-ui.js?v=20261217-1"></script>
     <script src="/safe-html.js"></script>
     <script>
         const apiBase = "/api";
@@ -865,9 +866,9 @@
                         ? `<button class="btn-edit" onclick="editPayrollEntry(
                                 ${entry.id},
                                 '${entry.entry_date_iso}',
-                                '${entry.clock_in_time_24}',
+                                '${PunchUI.prefill(entry.clock_in,entry.clock_in_edit_time||entry.clock_in_time_24)}',
                                 '${entry.clock_out_date_iso || entry.entry_date_iso}',
-                                '${entry.clock_out_time_24 || ""}'
+                                '${PunchUI.prefill(entry.clock_out,entry.clock_out_edit_time||entry.clock_out_time_24)}'
                             )">Edit</button>`
                         : "View only";
 
@@ -917,47 +918,15 @@
             document.getElementById("payrollTimecardModal").style.display = "flex";
         }
 
-        async function editPayrollEntry(
-            entryId,
-            clockInDate,
-            clockInTime,
-            clockOutDate,
-            clockOutTime
-        ) {
-            const newClockInDate = prompt("Clock In Date", clockInDate);
-            if (!newClockInDate) return;
-
-            const newClockInTime = prompt("Clock In Time (24hr)", clockInTime);
-            if (!newClockInTime) return;
-
-            const newClockOutDate = prompt("Clock Out Date", clockOutDate || "");
-            const newClockOutTime = prompt("Clock Out Time (24hr)", clockOutTime || "");
-            const reason = prompt("Reason for payroll edit:");
-            if (!reason) return;
-
-            const newClockOut = newClockOutDate && newClockOutTime
-                ? `${newClockOutDate} ${newClockOutTime}:00`
-                : null;
-
-            const response = await apiFetch(
-                `${apiBase}/supervisor/edit-time-entry`,
-                {
-                    method: "POST",
-                    body: JSON.stringify({
-                        time_entry_id: entryId,
-                        new_clock_in: `${newClockInDate} ${newClockInTime}:00`,
-                        new_clock_out: newClockOut,
-                        reason
-                    })
-                }
-            );
-            const data = await response.json();
-
-            showMessage(data.message || data.error, !!data.error);
-            if (response.ok) {
-                await loadPayrollSummary();
-                if (selectedEmployeeId) await viewPayrollTimecard(selectedEmployeeId);
-            }
+        async function editPayrollEntry(entryId, clockInDate, clockInTime, clockOutDate, clockOutTime) {
+            try {
+                const body = PunchUI.promptEdit(prompt,entryId,clockInDate,clockInTime,clockOutDate,clockOutTime,"Reason for edit:");
+                if (!body) return;
+                const response = await apiFetch(`${apiBase}/supervisor/edit-time-entry`,{method:"POST",body:JSON.stringify(body)});
+                const data = await response.json();
+                showMessage(data.message || data.error, !!data.error);
+                if (response.ok) { await loadPayrollSummary(); if (selectedEmployeeId) await viewPayrollTimecard(selectedEmployeeId); }
+            } catch (err) { showMessage(err.message,true); }
         }
 
         async function finalizeTimecard(employeeId) {

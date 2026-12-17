@@ -1,5 +1,6 @@
 'use strict';
 
+const {writePunchAudit}=require('../lib/punch-audit');
 const express = require('express');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const {visibleRecurringConflictDays,assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
@@ -348,21 +349,7 @@ function createSupervisorRouter({
         if(overlap.rows.length)throw Object.assign(new Error('The requested time overlaps another time entry.'),{statusCode:409});
         let updatedEntry;
         if (existing) {
-          await client.query(
-            `INSERT INTO time_entry_audit(
-               time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,
-               new_clock_in,new_clock_out,reason
-             ) VALUES($1,$2,$3,$4,$5,$6,$7)`,
-            [
-              existing.id,
-              req.user.id,
-              existing.clock_in,
-              existing.clock_out,
-              newClockIn,
-              newClockOut,
-              request.employee_reason,
-            ],
-          );
+          await writePunchAudit(client,existing.id,req.user.id,existing,pair,request.employee_reason);
 
           updatedEntry = await client.query(
             `UPDATE time_entries
@@ -391,19 +378,7 @@ function createSupervisorRouter({
             ],
           );
 
-          await client.query(
-            `INSERT INTO time_entry_audit(
-               time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,
-               new_clock_in,new_clock_out,reason
-             ) VALUES($1,$2,NULL,NULL,$3,$4,$5)`,
-            [
-              updatedEntry.rows[0].id,
-              req.user.id,
-              newClockIn,
-              newClockOut,
-              request.employee_reason,
-            ],
-          );
+          await writePunchAudit(client,updatedEntry.rows[0].id,req.user.id,null,pair,request.employee_reason);
         }
 
         const invalidated=await invalidateApprovals(client,affectedApprovals);
@@ -578,8 +553,10 @@ function createSupervisorRouter({
                to_char(clock_in,'MM/DD/YYYY') AS entry_date,
                to_char(clock_in,'HH12:MI AM') AS clock_in_time,
                to_char(clock_in,'HH24:MI') AS clock_in_time_24,
+               to_char(clock_in,'HH24:MI:SS.MS') AS clock_in_edit_time,
                CASE WHEN clock_out IS NULL THEN NULL ELSE to_char(clock_out,'HH12:MI AM') END AS clock_out_time,
                CASE WHEN clock_out IS NULL THEN NULL ELSE to_char(clock_out,'HH24:MI') END AS clock_out_time_24,
+               to_char(clock_out,'HH24:MI:SS.MS') AS clock_out_edit_time,
                CASE WHEN clock_out IS NULL THEN NULL ELSE to_char(clock_out,'YYYY-MM-DD') END AS clock_out_date_iso,
                CASE WHEN pending_clock_in IS NULL THEN NULL ELSE to_char(pending_clock_in,'HH12:MI AM') END AS pending_clock_in_time,
                CASE WHEN pending_clock_out IS NULL THEN NULL ELSE to_char(pending_clock_out,'HH12:MI AM') END AS pending_clock_out_time,
@@ -1005,12 +982,7 @@ function createSupervisorRouter({
           }
         }
 
-        await client.query(
-          `INSERT INTO time_entry_audit(
-             time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,new_clock_in,new_clock_out,reason
-           ) VALUES($1,$2,$3,$4,$5,$6,$7)`,
-          [timeEntryId, req.user.id, existing.clock_in, existing.clock_out, newClockIn, finalClockOut, reason],
-        );
+        await writePunchAudit(client,timeEntryId,req.user.id,existing,pair,reason);
 
         const result = await client.query(
           `UPDATE time_entries

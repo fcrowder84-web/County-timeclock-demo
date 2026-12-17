@@ -29,7 +29,7 @@ async function main(){
       CREATE TABLE department_heads(employee_id integer,department_id integer,active boolean);
       CREATE TABLE supervisor_employee_assignments(id bigserial PRIMARY KEY,employee_id integer,supervisor_employee_id integer,department_id integer,active boolean,ended_at timestamptz);
       CREATE TABLE timeclock_audit_log(id serial PRIMARY KEY,actor_employee_id integer,action text,target_type text,target_id text,details jsonb);
-      CREATE TABLE pay_period_approvals(employee_id integer,pay_period_start date,pay_period_end date,status text,employee_signed_at timestamptz,supervisor_approved_at timestamptz,payroll_finalized_at timestamptz);
+      CREATE TABLE pay_period_approvals(id serial PRIMARY KEY,employee_id integer,pay_period_start date,pay_period_end date,status text,employee_signed_at timestamptz,supervisor_approved_at timestamptz,payroll_finalized_at timestamptz);
       CREATE TABLE time_entries(id serial PRIMARY KEY,employee_id integer,clock_in timestamp,clock_out timestamp,deleted_at timestamptz,notes text,status text,deleted_by_employee_id integer,deletion_reason text);
       CREATE TABLE time_entry_audit(id serial PRIMARY KEY,time_entry_id integer,changed_by_employee_id integer,old_clock_in timestamp,old_clock_out timestamp,new_clock_in timestamp,new_clock_out timestamp,reason text);
       CREATE TABLE leave_entries(employee_id integer,leave_date date,status text,quarter_hours integer,leave_type text DEFAULT 'vacation');
@@ -46,9 +46,9 @@ async function main(){
       GRANT USAGE ON SCHEMA public TO timeclock_app;
       GRANT SELECT ON ALL TABLES IN SCHEMA public TO timeclock_app;
       GRANT SELECT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings,department_heads,supervisor_employee_assignments TO timeclock_app;
-      GRANT INSERT ON timeclock_audit_log,time_entries,time_entry_audit,supervisor_employee_assignments,time_change_requests TO timeclock_app;
+      GRANT INSERT ON pay_period_approvals,timeclock_audit_log,time_entries,time_entry_audit,supervisor_employee_assignments,time_change_requests TO timeclock_app;
       GRANT USAGE,SELECT ON SEQUENCE time_entries_id_seq TO timeclock_app;
-      GRANT USAGE,SELECT ON SEQUENCE timeclock_audit_log_id_seq,time_entry_audit_id_seq,supervisor_employee_assignments_id_seq,time_change_requests_id_seq TO timeclock_app;
+      GRANT USAGE,SELECT ON SEQUENCE pay_period_approvals_id_seq,timeclock_audit_log_id_seq,time_entry_audit_id_seq,supervisor_employee_assignments_id_seq,time_change_requests_id_seq TO timeclock_app;
     `);
     await owner.query(fs.readFileSync(path.join(__dirname,'../scripts/recurring-schedules-migration.sql'),'utf8'));
     // Fixed historical revision for the dry-run; the UI/API intentionally cannot backdate.
@@ -101,7 +101,7 @@ async function main(){
     // Completed dates from the known 2026 county holiday calendar.
     await owner.query(`INSERT INTO leave_entries VALUES(2,'2026-11-24','approved',32),(2,'2026-11-25','approved',16);
       INSERT INTO time_entries(employee_id,clock_in,clock_out,deleted_at) VALUES(2,'2026-11-30 08:00-05','2026-11-30 17:00-05',now());
-      INSERT INTO pay_period_approvals VALUES(2,'2026-12-01','2026-12-01','payroll_finalized',now(),now(),now());`);
+      INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status,employee_signed_at,supervisor_approved_at,payroll_finalized_at) VALUES(2,'2026-12-01','2026-12-01','payroll_finalized',now(),now(),now());`);
     const preview=await call('/2/preview?start=2026-11-23&end=2026-12-01');
     assert.equal(preview.status,200);
     assert.equal(preview.data.read_only,true);

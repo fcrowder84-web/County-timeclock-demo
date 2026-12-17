@@ -1,5 +1,6 @@
 'use strict';
 
+const {writePunchAudit}=require('./punch-audit');
 const {lockEmployeeMutation}=require('./employee-mutation-lock');
 const { insertPunchIntoSequence } = require('./punch-sequence');
 const {requestedEvent,REQUEST_COLUMNS}=require('./punch-timestamps');
@@ -17,6 +18,10 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
     const requestId = Number(req.body?.request_id);
     if (!Number.isInteger(requestId) || requestId <= 0) {
       return res.status(400).json({ error: 'Valid punch request is required' });
+    }
+    const companionId = req.body?.companion_request_id == null ? null : Number(req.body.companion_request_id);
+    if (companionId !== null && (!Number.isSafeInteger(companionId) || companionId <= 0 || companionId === requestId)) {
+      return res.status(400).json({error:'Valid companion request is required'});
     }
     const supervisorNote = String(req.body?.supervisor_note || '').trim();
 
@@ -72,14 +77,24 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
               AND time_entry_id IS NULL
               AND (requested_clock_in IS NULL) <> (requested_clock_out IS NULL)
               AND COALESCE(requested_clock_in,requested_clock_out)::date=$3::timestamp::date
-            ORDER BY ABS(EXTRACT(EPOCH FROM (COALESCE(requested_clock_in,requested_clock_out)-$3::timestamp)))
-            LIMIT 1
+            ORDER BY id
             FOR UPDATE`,
           [request.employee_id, requestId, punchAt],
         );
-        const companion = companionResult.rows[0] || null;
+        const candidates = companionResult.rows.map(row => ({row,event:punchEvent(row)}))
+          .filter(({event}) => +event.instant !== +punch.instant)
+          .sort((a,b) => Math.abs(a.event.instant-punch.instant)-Math.abs(b.event.instant-punch.instant) || a.row.id-b.row.id);
+        if (companionId === null && candidates.length > 1) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({code:'COMPANION_SELECTION_REQUIRED',error:'Select the intended companion punch; no requests have been approved.',
+            candidates:candidates.map(({row,event})=>({request_id:row.id,timestamp:event.timestamp,instant:event.instant.toISOString(),distance_minutes:Math.abs(event.instant-punch.instant)/60000}))});
+        }
+        const selected = companionId === null ? candidates[0] : candidates.find(({row})=>Number(row.id)===companionId);
+        if (companionId !== null && !selected) throw Object.assign(new Error('Companion selection changed; refresh and review the requests again.'),{statusCode:409});
+        if (!selected && companionResult.rows.length) throw Object.assign(new Error('Duplicate punch times require review.'),{statusCode:409});
+        const companion = selected?.row;
         if (companion) {
-          const pair = [punch,punchEvent(companion)].sort((a,b)=>a.instant-b.instant);
+          const pair = [punch,selected.event].sort((a,b)=>a.instant-b.instant);
           const firstAt=pair[0].timestamp,secondAt=pair[1].timestamp;
           if (+pair[1].instant <= +pair[0].instant) {
             await client.query('ROLLBACK');
@@ -99,12 +114,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
              VALUES($1,$2,$3,$4,'closed',$5,$6) RETURNING *`,
             [request.employee_id, firstAt, secondAt, `Created from approved punch requests #${request.id} and #${companion.id}`,pair[0].instant,pair[1].instant],
           );
-          await client.query(
-            `INSERT INTO time_entry_audit(
-               time_entry_id,changed_by_employee_id,old_clock_in,old_clock_out,new_clock_in,new_clock_out,reason
-             ) VALUES($1,$2,NULL,NULL,$3,$4,$5)`,
-            [inserted.rows[0].id, req.user.id, firstAt, secondAt, `${request.employee_reason || ''}${companion.employee_reason ? ` | ${companion.employee_reason}` : ''}`],
-          );
+          await writePunchAudit(client,inserted.rows[0].id,req.user.id,null,{clock_in:firstAt,clock_out:secondAt,clock_in_instant:pair[0].instant,clock_out_instant:pair[1].instant},`${request.employee_reason || ''}${companion.employee_reason ? ` | ${companion.employee_reason}` : ''}`);
 
           const invalidated=await invalidateApprovals(client,affectedApprovals);
 
@@ -134,6 +144,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
         }
       }
 
+      if (companionId !== null) throw Object.assign(new Error("The workday changed; refresh and review the requests again."),{statusCode:409});
       const affectedApprovals=await requireReopenForFinalized({
         db:client,
         user:req.user,
