@@ -872,7 +872,7 @@ function createSupervisorRouter({
         if (approval.payroll_finalized_at) {
           const canReopen =
             userHasPermission(req.user,'reopen_timecard')
-            && await canAccessEmployee(req.user,employeeId,['reopen_timecard'],client);
+            && await canAccessEmployee(req.user,employeeId,['reopen_timecard'],client,{lockActor:true});
           if(!canReopen){
             await client.query('ROLLBACK');
             return res.status(403).json({ error: 'Reopen permission is required for a payroll-finalized timecard.' });

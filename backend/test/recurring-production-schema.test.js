@@ -43,7 +43,7 @@ async function main(){
     }
     await owner.query(`GRANT USAGE ON SCHEMA public TO timeclock_app;
       GRANT SELECT ON ALL TABLES IN SCHEMA public TO timeclock_app;
-      GRANT INSERT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings TO timeclock_app;
+      GRANT INSERT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings,department_heads,supervisor_employee_assignments TO timeclock_app;
       GRANT INSERT ON timeclock_audit_log,time_entry_audit,time_punch_metadata TO timeclock_app;
       GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO timeclock_app;
       INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source)

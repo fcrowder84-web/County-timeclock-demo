@@ -40,7 +40,7 @@ async function requireReopenForFinalized({
   const approvals=await lockApprovalsForTimestamps(db,employeeId,timestamps);
   const finalized=approvals.filter(row=>row.payroll_finalized_at||row.status==='payroll_finalized');
   if(finalized.length){
-    const canReopen=await canAccessEmployee(user,employeeId,['reopen_timecard'],db);
+    const canReopen=await canAccessEmployee(user,employeeId,['reopen_timecard'],db,{lockActor:true});
     if(!canReopen){
       const error=new Error('Reopen permission is required before changing a payroll-finalized timecard.');
       error.statusCode=403;

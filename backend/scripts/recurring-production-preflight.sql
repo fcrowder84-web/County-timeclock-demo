@@ -8,7 +8,7 @@ DECLARE
   missing text;
   required_tables text[] := ARRAY['employees','pay_period_approvals','time_entries','leave_entries','time_change_requests',
     'forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers',
-    'weekly_hours_cap_history','weekly_cap_extra_hours','settings','timeclock_audit_log','time_entry_audit'];
+    'weekly_hours_cap_history','weekly_cap_extra_hours','settings','timeclock_audit_log','time_entry_audit','department_heads','supervisor_employee_assignments'];
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='timeclock_app') THEN
     RAISE EXCEPTION 'Missing timeclock_app role';
@@ -17,7 +17,9 @@ BEGIN
     IF to_regclass('public.'||t) IS NULL THEN RAISE EXCEPTION 'Missing table: %',t; END IF;
     IF NOT has_table_privilege('timeclock_app','public.'||t,'SELECT') THEN RAISE EXCEPTION 'App role cannot read %',t; END IF;
   END LOOP;
-  IF NOT has_table_privilege('timeclock_app','public.employees','UPDATE') THEN RAISE EXCEPTION 'App role cannot acquire employee row lock'; END IF;
+  FOREACH t IN ARRAY ARRAY['employees','department_heads','supervisor_employee_assignments'] LOOP
+    IF NOT has_table_privilege('timeclock_app','public.'||t,'UPDATE') THEN RAISE EXCEPTION 'App role cannot acquire row lock on %',t; END IF;
+  END LOOP;
   FOREACH t IN ARRAY ARRAY['time_entries','timeclock_audit_log','time_entry_audit'] LOOP
     IF NOT has_table_privilege('timeclock_app','public.'||t,'INSERT') THEN RAISE EXCEPTION 'App role cannot insert into %',t; END IF;
   END LOOP;

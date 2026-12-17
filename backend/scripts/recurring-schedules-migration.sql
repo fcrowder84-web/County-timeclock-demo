@@ -224,6 +224,8 @@ CREATE FUNCTION recurring_schema_ready() RETURNS boolean LANGUAGE sql STABLE SET
    AND (has_table_privilege(current_user,'public.recurring_employment_gaps','SELECT'))
    AND (has_table_privilege(current_user,'public.recurring_schedule_revisions','SELECT') AND has_table_privilege(current_user,'public.recurring_schedule_revisions','INSERT'))
    AND (has_table_privilege(current_user,'public.recurring_generation_reviews','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_reviews','INSERT') AND has_table_privilege(current_user,'public.recurring_generation_reviews','UPDATE'))
+   AND has_table_privilege(current_user,'public.department_heads','SELECT') AND has_table_privilege(current_user,'public.department_heads','UPDATE')
+   AND has_table_privilege(current_user,'public.supervisor_employee_assignments','SELECT') AND has_table_privilege(current_user,'public.supervisor_employee_assignments','UPDATE')
    AND has_table_privilege(current_user,'public.timeclock_audit_log','INSERT')
    AND has_sequence_privilege(current_user,'public.recurring_schedule_revisions_id_seq','USAGE')
    AND has_sequence_privilege(current_user,'public.recurring_generation_days_id_seq','USAGE')

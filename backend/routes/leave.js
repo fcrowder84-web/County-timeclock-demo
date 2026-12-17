@@ -158,7 +158,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     if(finalized.length){
       const canReopen=
         userHasAnyPermission(user,['reopen_timecard'])
-        && await canAccessEmployee(user,employeeId,['reopen_timecard'],client);
+        && await canAccessEmployee(user,employeeId,['reopen_timecard'],client,{lockActor:true});
       if(!canReopen){
         const error=new Error('Reopen permission is required before changing leave in a payroll-finalized timecard.');
         error.statusCode=403;
@@ -649,7 +649,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
           throw error;
         }
       } else {
-        await requireScopedCapability(req.user, entry.employee_id, 'approve_leave',undefined,client);
+        await requireScopedCapability(req.user, entry.employee_id, 'approve_leave',undefined,client,{lockActor:true});
       }
 
       const status = String(req.body.status || '').toLowerCase();
@@ -812,7 +812,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       if(existingApproval?.payroll_finalized_at||existingApproval?.status==='payroll_finalized'){
         const canReopen=
           userHasAnyPermission(req.user,['reopen_timecard'])
-          && await canAccessEmployee(req.user,employeeId,['reopen_timecard'],client);
+          && await canAccessEmployee(req.user,employeeId,['reopen_timecard'],client,{lockActor:true});
         if(!canReopen){
           await client.query('ROLLBACK');
           return res.status(403).json({error:'Reopen permission is required for a payroll-finalized timecard.'});

@@ -43,7 +43,7 @@ async function processDay(pool,employeeId,day,{enforceRecoveryWindow=true}={}){
       // before commit. Missing history or calculation errors still roll back.
       const {summary}=await loadExtraHoursSummary(client,employeeId,period);
       // Approved extras may only become valid after several missing shifts
-      // are recovered. Persist independently valid hours; signoff, approval,
+      // are recovered. Persist independently valid hours; supervisor approval,
       // finalization and print/export continue to block invalid extras.
       if(summary.period.cap_extra_invalid)result.reason='generated_pending_cap_extra_review';
     }
