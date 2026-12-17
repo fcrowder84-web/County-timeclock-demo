@@ -31,7 +31,8 @@ const { createSettingsRouter } = require("./routes/settings");
 const { createRecurringSchedulesRouter } = require("./routes/recurring-schedules");
 const { startRecurringGeneration } = require("./lib/recurring-generation-job");
 const { recurringPayrollReviewDays } = require("./lib/recurring-generation-conflicts");
-const { fetchPortalAuthorization } = require("./lib/portal-authorization");
+const { fetchPortalAuthorization,portalAuthorizationRevoked } = require("./lib/portal-authorization");
+const {validateDirectorySnapshot,retryableDirectoryFailure}=require("./lib/portal-directory-snapshot");
 const { canManageTeamStructureScope } = require("./lib/team-scope");
 
 const { syncOrganizationalDepartmentHead } = require("./lib/department-head-sync");
@@ -83,7 +84,7 @@ async function refreshPortalAuthorization(user) {
     portalUserId: user.portal_user_id,
   });
 
-  if (!current.exists || current.is_active !== true || current.timeclock_access !== true) {
+  if (portalAuthorizationRevoked(current,cacheKey)) {
     // Deactivation and organizational authority removal are one transaction;
     // an inactive account is never promoted by an intermediate upsert.
     const client=await pool.connect();
@@ -373,7 +374,7 @@ async function syncPortalUser(payload,observedAt=new Date().toISOString()){
 async function syncPortalLogin(payload){
   const observedAt=new Date().toISOString();
   const current=await fetchPortalAuthorization({directoryUrl:PORTAL_DIRECTORY_URL,apiKey:PORTAL_DIRECTORY_API_KEY,portalUserId:payload.sub});
-  if(!current.exists||current.is_active!==true||current.timeclock_access!==true||String(current.portal_user_id)!==String(payload.sub))
+  if(portalAuthorizationRevoked(current,payload.sub))
     throw Object.assign(new Error('TimeClock access has been removed or not granted'),{statusCode:403});
   return syncPortalUser({sub:current.portal_user_id,employee_number:current.employee_number,email:current.email,
     first_name:current.first_name,last_name:current.last_name,department_id:current.portal_department_id,department_name:current.department_name,
@@ -452,14 +453,7 @@ async function syncPortalDirectory(trigger="scheduled"){
     const response=await fetch(PORTAL_DIRECTORY_URL,{headers:{"x-internal-api-key":PORTAL_DIRECTORY_API_KEY,accept:"application/json"},signal:AbortSignal.timeout(15000)});
     if(!response.ok)throw new Error(`Portal directory returned HTTP ${response.status}`);
     const body=await response.json();
-    if(!body||!Array.isArray(body.employees))throw new Error("Portal directory response is missing the employees array; refusing destructive sync");
-    const employees=body.employees,ids=new Set();
-    for(const item of employees){
-      if(!item||!item.portal_user_id||!item.first_name||!item.last_name)throw new Error("Portal directory contains an incomplete employee record; refusing destructive sync");
-      const id=String(item.portal_user_id);
-      if(ids.has(id))throw new Error(`Portal directory contains duplicate portal_user_id ${id}`);
-      ids.add(id);
-    }
+    const {employees,ids}=validateDirectorySnapshot(body);
     const current=await pool.query("SELECT COUNT(*)::int AS count FROM employees WHERE auth_source='portal' AND active=TRUE");
     const currentActive=Number(current.rows[0]?.count||0);
     if(currentActive>0&&employees.length===0)throw new Error("Portal directory returned zero employees while active Portal users exist; refusing mass deactivation");
@@ -469,15 +463,22 @@ async function syncPortalDirectory(trigger="scheduled"){
       try{const result=await withPortalEmployeeTransaction(item.portal_user_id,client=>upsertDirectoryEmployee(client,item,observedAt));
       if(result.activated)activated++;}catch(err){failures.push(err);}
     }
+    // A failed non-transient upsert may expose invalid/conflicting data not
+    // knowable from the JSON alone. Never perform removals in that case.
+    if(failures.some(err=>!retryableDirectoryFailure(err)))throw failures.find(err=>!retryableDirectoryFailure(err));
     const missing=await pool.query(`SELECT id,portal_user_id::text FROM employees WHERE auth_source='portal' AND active=TRUE
       AND NOT (portal_user_id::text=ANY($1::text[])) ORDER BY id`,[Array.from(ids)]);
     for(const row of missing.rows){
-      try{deactivated+=await withPortalEmployeeTransaction(row.portal_user_id,async client=>{
+      try{
+        const removalObservedAt=new Date().toISOString();
+        const authorization=await fetchPortalAuthorization({directoryUrl:PORTAL_DIRECTORY_URL,apiKey:PORTAL_DIRECTORY_API_KEY,portalUserId:row.portal_user_id});
+        if(!portalAuthorizationRevoked(authorization,row.portal_user_id))throw Error('Portal directory omitted an eligible employee; retaining access and retrying sync');
+        deactivated+=await withPortalEmployeeTransaction(row.portal_user_id,async client=>{
         await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[row.id]);
         const removed=await client.query(`UPDATE employees SET active=FALSE,is_active=FALSE,portal_permissions='[]'::jsonb,
           role='employee',app_admin_scope='own',access_removed_at=COALESCE(access_removed_at,NOW()),directory_sync_state='removed',last_portal_sync_at=$3::timestamptz
           WHERE id=$1 AND portal_user_id::text=$2 AND auth_source='portal' AND active=TRUE
-          AND (last_portal_sync_at IS NULL OR last_portal_sync_at<=$3::timestamptz) RETURNING id`,[row.id,row.portal_user_id,observedAt]);
+          AND (last_portal_sync_at IS NULL OR last_portal_sync_at<=$3::timestamptz) RETURNING id`,[row.id,row.portal_user_id,removalObservedAt]);
         if(removed.rowCount)await client.query('UPDATE department_heads SET active=FALSE WHERE employee_id=$1 AND active=TRUE',[row.id]);
         return removed.rowCount;
       });}catch(err){failures.push(err);}

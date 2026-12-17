@@ -5,6 +5,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
 const {normalizePermissions,deriveLegacyRole,currentAuthorizationForUser}=require('../lib/permissions');
+const snapshotValidation={...require('../lib/portal-directory-snapshot'),...require('../lib/portal-authorization')};
 const path=require('node:path');
 const {Pool}=require('pg');
 const {processDay,recordReview,runRecurringGeneration}=require('../lib/recurring-generation-job');
@@ -616,7 +617,7 @@ async function main(){
       await owner.query("UPDATE employees SET auth_source='portal',portal_user_id=$1 WHERE id=8",[portalId]);
       await owner.query("GRANT INSERT,UPDATE ON portal_directory_sync_log,departments TO timeclock_app");
       const sync=vm.runInNewContext('const APPLICATION_ROLES='+syncSource+';({syncPortalUser,syncPortalDirectory})',{
-        pool:syncOne,normalizePermissions,deriveLegacyRole,process:{env:{PORTAL_DIRECTORY_URL:'https://fixture.invalid',PORTAL_DIRECTORY_API_KEY:'fixture'}},
+        pool:syncOne,normalizePermissions,deriveLegacyRole,...snapshotValidation,fetchPortalAuthorization:async({portalUserId})=>({portal_user_id:portalUserId,exists:false}),process:{env:{PORTAL_DIRECTORY_URL:'https://fixture.invalid',PORTAL_DIRECTORY_API_KEY:'fixture'}},
         fetch:async()=>({ok:true,json:async()=>({employees:[{portal_user_id:portalId,first_name:'Test',last_name:'Rehired'}]})}),AbortSignal,console
       });
       const holder=await owner.connect();
@@ -676,7 +677,7 @@ async function main(){
             return result;
           },release:()=>c.release()};
         }};
-        const context={pool,normalizePermissions,deriveLegacyRole,currentAuthorizationForUser,process:{env:{
+        const context={pool,normalizePermissions,deriveLegacyRole,currentAuthorizationForUser,...snapshotValidation,process:{env:{
           PORTAL_DIRECTORY_URL:'https://fixture.invalid',PORTAL_DIRECTORY_API_KEY:'fixture',PORTAL_AUTH_CACHE_TTL_MS:'0'}},
           fetch:async()=>({ok:true,json:async()=>({employees:directoryRows})}),AbortSignal,console,
           fetchPortalAuthorization:async({portalUserId})=>portalRecords.get(String(portalUserId)),
