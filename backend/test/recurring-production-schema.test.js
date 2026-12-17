@@ -367,6 +367,15 @@ async function main(){
       INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(13,'2026-11-01 01:30','2026-11-01 02:30','closed');
       INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(13,'2026-10-19',NULL,'synthetic-test') ON CONFLICT DO NOTHING;`);
     assert.deepEqual(await recurringPayrollReviewDays(app,13,past),['2026-11-01']);
+    const unknownScope={...shared,canAccessEmployee:async(_u,id)=>Number(id)===13};
+    const legacySign=makeRes();await route(createEmployeeRouter(unknownScope),'post','/submit-timecard')({user:{id:13}},legacySign);
+    assert.equal(legacySign.statusCode,409,JSON.stringify(legacySign.body));
+    const legacyPayroll=createPayrollRouter({...unknownScope,recurringConflictCheck:recurringPayrollReviewDays});
+    for(const url of ['/payroll/export-current-period','/payroll/print-timecards']){
+      const blocked=makeRes();await route(legacyPayroll,'get',url)({user:{id:1}},blocked);
+      assert.equal(blocked.statusCode,409,JSON.stringify(blocked.body));
+      assert.deepEqual(blocked.body.recurring_conflicts,[{employee_id:13,dates:['2026-11-01']}]);
+    }
     const ordinaryId=(await owner.query('SELECT id FROM time_entries WHERE employee_id=13')).rows[0].id;
     const verified=makeRes();
     await route(scheduleRouter,'post','/admin/recurring-schedules/:employeeId/resolve-timestamp')({user:{id:1,app_admin_scope:'all'},params:{employeeId:'13'},body:{entry_id:ordinaryId,clock_in_instant:'2026-11-01T01:30:00-04:00',clock_out_instant:'2026-11-01T02:30:00-05:00',reason:'Verified against synthetic source record'}},verified);
@@ -398,6 +407,19 @@ async function main(){
       assert.equal(new Date(outRes.body.entry.clock_out_instant).toISOString(),new Date(end).toISOString());
       assert.deepEqual(await recurringPayrollReviewDays(app,id,past),[]);
       assert.equal((await loadExtraHoursSummary(app,id,past)).summary.period.total_worked_hours,hours);
+      const scoped={...shared,canAccessEmployee:async(_u,target)=>Number(target)===id};
+      const signed=makeRes();await route(createEmployeeRouter(scoped),'post','/submit-timecard')({user:{id}},signed);
+      assert.equal(signed.statusCode,200,JSON.stringify(signed.body));
+      const approved=makeRes();await route(createSupervisorRouter(scoped),'post','/supervisor/approve-timecard')({user:{id:1},body:{employee_id:id}},approved);
+      assert.equal(approved.statusCode,200,JSON.stringify(approved.body));
+      const payroll=createPayrollRouter({...scoped,recurringConflictCheck:recurringPayrollReviewDays});
+      const finalized=makeRes();await route(payroll,'post','/payroll/finalize-timecard')({user:{id:1},body:{employee_id:id}},finalized);
+      assert.equal(finalized.statusCode,200,JSON.stringify(finalized.body));
+      for(const url of ['/payroll/export-current-period','/payroll/print-timecards']){
+        const exported=makeRes();await route(payroll,'get',url)({user:{id:1}},exported);
+        assert.equal(exported.statusCode,200,JSON.stringify(exported.body));
+        assert.equal(exported.body.timecard_summaries[id].period.total_worked_hours,hours);
+      }
     }
     // Cross-actor schedule saves need compatible key-share locks on actors.
     const future=(await owner.query("SELECT to_char((now() AT TIME ZONE 'America/New_York')::date+21,'YYYY-MM-DD') AS day")).rows[0].day;
@@ -596,11 +618,12 @@ async function main(){
       const holder=await owner.connect();
       try{
         await holder.query('BEGIN');await holder.query('SELECT id FROM employees WHERE id=8 FOR NO KEY UPDATE');
-        let notify;const locked=new Promise(r=>notify=r);
+        let notify,interruptRevocation=false;const locked=new Promise(r=>notify=r);
         const pool={query:(sql,args)=>realPool.query(sql,args),connect:async()=>{
           const c=await realPool.connect();return {query:async(sql,args)=>{
             const result=await c.query(sql,args);
             if(sql.includes('pg_try_advisory_xact_lock')&&args?.[0]===portalId)notify();
+            if(interruptRevocation&&sql.includes("UPDATE employees SET portal_permissions='[]'"))throw Error('Interrupted revoked authorization');
             return result;
           },release:()=>c.release()};
         }};
@@ -634,6 +657,26 @@ async function main(){
         assert(results.every(r=>r.statusCode===200),JSON.stringify(results));
         assert(results.every(r=>new Date(r.body.entry.clock_out_instant).toISOString()===new Date(at).toISOString()));
         assert.equal((await batch)?.code,'55P03');
+        if(max===1){
+          const id=ids[0],portalKey=identity(id),eligible=portalRecords.get(portalKey);
+          await owner.query('UPDATE employees SET active=false,is_active=false WHERE id=$1',[id]);
+          const gaps=async()=> (await owner.query('SELECT id,start_date,end_date FROM recurring_employment_gaps WHERE employee_id=$1 ORDER BY id',[id])).rows;
+          const original=await gaps();assert(original.some(g=>g.end_date===null));
+          portalRecords.set(portalKey,{...eligible,is_active:false,timeclock_access:false});
+          interruptRevocation=true;
+          await assert.rejects(auth.requireUser({headers:{authorization:String(id)}},makeRes(),err=>{if(err)throw err;}),/Interrupted revoked authorization/);
+          interruptRevocation=false;
+          assert.deepEqual(await gaps(),original,'Interrupted refresh must not close an existing employment gap');
+          const revoked=makeRes();
+          await auth.requireUser({headers:{authorization:String(id)}},revoked,err=>{throw err||Error('Revoked account authenticated');});
+          assert.equal(revoked.statusCode,401);
+          assert.deepEqual(await gaps(),original,'Successful revoked refresh must not create a false rehire');
+          portalRecords.set(portalKey,eligible);
+          let reauthorized=false;
+          await auth.requireUser({headers:{authorization:String(id)}},makeRes(),err=>{if(err)throw err;reauthorized=true;});
+          assert(reauthorized);
+          assert((await gaps()).every(g=>g.end_date!==null),'Only a true eligible rehire closes the gap');
+        }
       }finally{await holder.query('ROLLBACK');holder.release();await realPool.end();}
     }
     // Discovery cannot wait indefinitely on DDL/table-level contention.
