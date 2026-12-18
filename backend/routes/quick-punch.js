@@ -180,7 +180,8 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
           [req.user.id,statusAt],
         ),
         pool.query(
-          `SELECT id,clock_in,pending_clock_out,COUNT(*) OVER()::int AS total_incomplete
+          `SELECT id,clock_in,pending_clock_out,COUNT(*) OVER()::int AS total_incomplete,
+                  recurring_resolved_instant(clock_in,clock_in_instant) AS clock_in_instant
              FROM time_entries
             WHERE employee_id=$1
               AND deleted_at IS NULL
@@ -198,6 +199,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       const clockedIn = Boolean(openEntry);
       const historical = historicalResult.rows.map(row => ({
         id: row.id, clock_in: row.clock_in,
+        clock_in_instant:row.clock_in_instant||null,
         pending_clock_out: row.pending_clock_out || null,
       }));
 

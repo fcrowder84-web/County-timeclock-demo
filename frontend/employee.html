@@ -360,7 +360,7 @@
                 <input type="date" id="requestClockInDate">
 
                 <label>Clock In Time</label>
-                <select id="requestClockInTime"></select>
+                <input type="text" id="requestClockInTime" list="requestTimeChoices" placeholder="HH:mm or HH:mm-04:00">
             </div>
 
             <div id="requestClockOutFields">
@@ -368,7 +368,8 @@
                 <input type="date" id="requestClockOutDate">
 
                 <label>Clock Out Time</label>
-                <select id="requestClockOutTime"></select>
+                <input type="text" id="requestClockOutTime" list="requestTimeChoices" placeholder="HH:mm or HH:mm-05:00">
+                <datalist id="requestTimeChoices"></datalist>
             </div>
 
             <label>Reason for Request</label>
@@ -598,66 +599,16 @@
         }
 
         function buildTimestamp(dateValue, timeValue) {
-            if (!dateValue || !timeValue) return "";
-            return `${dateValue} ${timeValue}:00`;
+            return PunchUI.serialize(dateValue,timeValue);
         }
 
-        function populateTimeDropdown(selectId) {
-            const select = document.getElementById(selectId);
-            select.innerHTML = "";
-
-            const blank = document.createElement("option");
-            blank.value = "";
-            blank.textContent = "--";
-            select.appendChild(blank);
-
-            for (let hour = 0; hour < 24; hour++) {
-                for (let minute of [0, 15, 30, 45]) {
-                    const value =
-                        String(hour).padStart(2, "0") +
-                        ":" +
-                        String(minute).padStart(2, "0");
-
-                    const displayHour = hour % 12 === 0 ? 12 : hour % 12;
-                    const amPm = hour < 12 ? "AM" : "PM";
-                    const display =
-                        `${displayHour}:${String(minute).padStart(2, "0")} ${amPm}`;
-
-                    const option = document.createElement("option");
-                    option.value = value;
-                    option.textContent = display;
-                    select.appendChild(option);
-                }
+        function populateTimeChoices() {
+            const list=document.getElementById("requestTimeChoices");
+            for(let minute=0;minute<1440;minute+=15){
+                const option=document.createElement("option");
+                option.value=String(Math.floor(minute/60)).padStart(2,"0")+":"+String(minute%60).padStart(2,"0");
+                list.appendChild(option);
             }
-        }
-
-        function setTimeDropdownValue(selectId, value) {
-            const select = document.getElementById(selectId);
-            const normalized = (value || "").slice(0, 5);
-
-            if (!normalized) {
-                select.value = "";
-                return;
-            }
-
-            const existingOption = Array.from(select.options)
-                .find(option => option.value === normalized);
-
-            if (!existingOption) {
-                const [hourText, minuteText] = normalized.split(":");
-                const hour = Number(hourText);
-                const minute = Number(minuteText);
-                const displayHour = hour % 12 === 0 ? 12 : hour % 12;
-                const amPm = hour < 12 ? "AM" : "PM";
-
-                const option = document.createElement("option");
-                option.value = normalized;
-                option.textContent =
-                    `${displayHour}:${String(minute).padStart(2, "0")} ${amPm}`;
-                select.appendChild(option);
-            }
-
-            select.value = normalized;
         }
 
         function getApprovalStatus(approval) {
@@ -786,9 +737,9 @@
                                 onclick="openRequestModal(
                                     ${entry.id},
                                     '${entry.entry_date_iso}',
-                                    '${entry.clock_in_24}',
-                                    '${entry.entry_date_iso}',
-                                    '${entry.clock_out_24 || ""}',
+                                    '${PunchUI.prefill(entry.clock_in,entry.clock_in_edit_time||entry.clock_in_24)}',
+                                    '${entry.clock_out_date_iso||entry.entry_date_iso}',
+                                    '${PunchUI.prefill(entry.clock_out,entry.clock_out_edit_time||entry.clock_out_24)}',
                                     'request'
                                 )">
                                 Request Change
@@ -1037,9 +988,9 @@
             currentEditMode = editMode;
 
             document.getElementById("requestClockInDate").value = clockInDate || "";
-            setTimeDropdownValue("requestClockInTime", clockInTime);
+            document.getElementById("requestClockInTime").value = clockInTime || "";
             document.getElementById("requestClockOutDate").value = clockOutDate || clockInDate || "";
-            setTimeDropdownValue("requestClockOutTime", clockOutTime);
+            document.getElementById("requestClockOutTime").value = clockOutTime || "";
             document.getElementById("requestReason").value = "";
             showRequestMessage("", false);
 
@@ -1148,8 +1099,7 @@
             }
         }
 
-        populateTimeDropdown("requestClockInTime");
-        populateTimeDropdown("requestClockOutTime");
+        populateTimeChoices();
 
             function showPinChangeView() {
 

@@ -431,7 +431,8 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
         if(text.includes('FROM pay_period_approvals'))return {rows:[]};
         if(text.includes('AS total_incomplete')){
           assert.match(text,/clock_in::date<\(\$2::timestamptz AT TIME ZONE 'America\/New_York'\)::date/);
-          return {rows:historical};
+          assert(text.includes('recurring_resolved_instant(clock_in,clock_in_instant) AS clock_in_instant'));
+          return {rows:historical.map(row=>({...row,clock_in_instant:row.clock_in}))};
         }
         if(text.startsWith('SELECT id,clock_in,pending_clock_out')){
           assert.match(text,/clock_in::date=(?:\(NOW\(\)|\(\$2::timestamptz) AT TIME ZONE 'America\/New_York'\)::date/);
@@ -471,6 +472,8 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     assert.strictEqual(res.body.next_action,'clock_in');
     assert.strictEqual(res.body.historical_incomplete_count,2);
     assert.deepStrictEqual(res.body.historical_incomplete_entries.map(row=>row.id),[71,70]);
+    assert.deepStrictEqual(res.body.historical_incomplete_entries.map(row=>row.clock_in),historical.map(row=>row.clock_in));
+    assert.deepStrictEqual(res.body.historical_incomplete_entries.map(row=>row.clock_in_instant),historical.map(row=>row.clock_in));
     const statusReads=dayQueries.filter(({text})=>text.includes('AS total_incomplete')
       ||text.startsWith('SELECT id,clock_in,pending_clock_out'));
     assert(statusReads.every(({args})=>args[1] instanceof Date
