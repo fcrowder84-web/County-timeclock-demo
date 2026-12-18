@@ -46,8 +46,8 @@ async function main(){
     }
     await owner.query(`GRANT USAGE ON SCHEMA public TO timeclock_app;
       GRANT SELECT ON ALL TABLES IN SCHEMA public TO timeclock_app;
-      GRANT INSERT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings,department_heads,supervisor_employee_assignments TO timeclock_app;
-      GRANT INSERT ON timeclock_audit_log,time_entry_audit,time_punch_metadata TO timeclock_app;
+      GRANT INSERT,UPDATE ON employees,pay_period_approvals,time_entries,leave_entries,time_change_requests,forced_lunch_setting_history,forced_lunch_waiver_requests,forced_lunch_waivers,weekly_hours_cap_history,weekly_cap_extra_hours,settings,department_heads,supervisor_employee_assignments,departments,portal_directory_sync_log TO timeclock_app;
+      GRANT INSERT ON timeclock_audit_log,time_entry_audit,time_punch_metadata,weekly_cap_extra_hours_audit,correction_requests TO timeclock_app;
       GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO timeclock_app;
       INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source)
       VALUES (2,'2026-11-16',40,'synthetic-test') ON CONFLICT(employee_id,effective_date) DO UPDATE SET weekly_hours_cap=40;`);
@@ -108,6 +108,20 @@ async function main(){
     await rejectPrivilegeDrift('REVOKE UPDATE ON pay_period_approvals FROM timeclock_app','GRANT UPDATE ON pay_period_approvals TO timeclock_app',/row lock on pay_period_approvals/);
     await rejectPrivilegeDrift('REVOKE INSERT ON pay_period_approvals FROM timeclock_app','GRANT INSERT ON pay_period_approvals TO timeclock_app',/cannot insert into pay_period_approvals/);
     await rejectPrivilegeDrift('REVOKE USAGE ON SEQUENCE pay_period_approvals_id_seq FROM timeclock_app','GRANT USAGE ON SEQUENCE pay_period_approvals_id_seq TO timeclock_app',/allocate IDs on pay_period_approvals_id_seq/);
+    await rejectPrivilegeDrift('REVOKE UPDATE ON leave_entries FROM timeclock_app','GRANT UPDATE ON leave_entries TO timeclock_app',/row lock on leave_entries/);
+    await rejectPrivilegeDrift('REVOKE INSERT ON leave_entries FROM timeclock_app','GRANT INSERT ON leave_entries TO timeclock_app',/cannot insert into leave_entries/);
+    await rejectPrivilegeDrift('REVOKE USAGE ON SEQUENCE leave_entries_id_seq FROM timeclock_app','GRANT USAGE ON SEQUENCE leave_entries_id_seq TO timeclock_app',/allocate IDs on leave_entries_id_seq/);
+    await rejectPrivilegeDrift('REVOKE INSERT ON forced_lunch_waivers FROM timeclock_app','GRANT INSERT ON forced_lunch_waivers TO timeclock_app',/cannot insert into forced_lunch_waivers/);
+    await rejectPrivilegeDrift('REVOKE UPDATE ON portal_directory_sync_log FROM timeclock_app','GRANT UPDATE ON portal_directory_sync_log TO timeclock_app',/row lock on portal_directory_sync_log/);
+    await rejectPrivilegeDrift('CREATE ROLE metadata_drift; GRANT UPDATE(location_status) ON time_punch_metadata TO metadata_drift; GRANT metadata_drift TO timeclock_app',
+      'REVOKE metadata_drift FROM timeclock_app; REVOKE UPDATE(location_status) ON time_punch_metadata FROM metadata_drift; DROP ROLE metadata_drift',/Audit history not append-only/);
+    const leaveTx=await app.connect();
+    try {
+      await leaveTx.query('BEGIN');
+      const {id}=(await leaveTx.query("INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id) VALUES(3,'2026-11-20','sick',1,'pending',3) RETURNING id")).rows[0];
+      await leaveTx.query('SELECT id FROM leave_entries WHERE id=$1 FOR UPDATE',[id]);
+      for (const status of ['approved','voided']) await leaveTx.query('UPDATE leave_entries SET status=$2 WHERE id=$1',[id,status]);
+    }finally{await leaveTx.query('ROLLBACK');leaveTx.release();}
     const approvalTx=await app.connect();
     try{
       await approvalTx.query('BEGIN');

@@ -7,8 +7,9 @@ DECLARE
   t text;
   missing text;
   required_tables text[] := ARRAY['employees','pay_period_approvals','time_entries','leave_entries','time_change_requests',
-    'forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers',
-    'weekly_hours_cap_history','weekly_cap_extra_hours','settings','timeclock_audit_log','time_entry_audit','department_heads','supervisor_employee_assignments'];
+      'forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers','weekly_hours_cap_history','weekly_cap_extra_hours',
+      'settings','timeclock_audit_log','time_entry_audit','department_heads','supervisor_employee_assignments',
+      'departments','portal_directory_sync_log','time_punch_metadata','weekly_cap_extra_hours_audit','correction_requests'];
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='timeclock_app') THEN
     RAISE EXCEPTION 'Missing timeclock_app role';
@@ -17,19 +18,28 @@ BEGIN
     IF to_regclass('public.'||t) IS NULL THEN RAISE EXCEPTION 'Missing table: %',t; END IF;
     IF NOT has_table_privilege('timeclock_app','public.'||t,'SELECT') THEN RAISE EXCEPTION 'App role cannot read %',t; END IF;
   END LOOP;
-  FOREACH t IN ARRAY ARRAY['employees','department_heads','supervisor_employee_assignments','pay_period_approvals'] LOOP
+  IF NOT has_schema_privilege('timeclock_app','public','USAGE') THEN
+    RAISE EXCEPTION 'App role cannot access public schema';
+  END IF;
+  FOREACH t IN ARRAY ARRAY['employees','department_heads','supervisor_employee_assignments','pay_period_approvals','time_entries',
+      'time_change_requests','leave_entries','forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers',
+      'weekly_hours_cap_history','weekly_cap_extra_hours','settings','departments','portal_directory_sync_log'] LOOP
     IF NOT has_table_privilege('timeclock_app','public.'||t,'UPDATE') THEN RAISE EXCEPTION 'App role cannot acquire row lock on %',t; END IF;
   END LOOP;
-  FOREACH t IN ARRAY ARRAY['time_entries','time_change_requests','supervisor_employee_assignments','timeclock_audit_log','time_entry_audit','pay_period_approvals'] LOOP
+  FOREACH t IN ARRAY ARRAY['employees','department_heads','supervisor_employee_assignments','pay_period_approvals','time_entries',
+      'time_change_requests','leave_entries','forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers',
+      'weekly_hours_cap_history','weekly_cap_extra_hours','settings','departments','portal_directory_sync_log',
+      'timeclock_audit_log','time_entry_audit','time_punch_metadata','weekly_cap_extra_hours_audit','correction_requests'] LOOP
     IF NOT has_table_privilege('timeclock_app','public.'||t,'INSERT') THEN RAISE EXCEPTION 'App role cannot insert into %',t; END IF;
   END LOOP;
-  IF NOT has_table_privilege('timeclock_app','public.time_change_requests','UPDATE') THEN RAISE EXCEPTION 'App role cannot update correction requests'; END IF;
-  FOREACH t IN ARRAY ARRAY['pay_period_approvals_id_seq','time_entries_id_seq','time_change_requests_id_seq','supervisor_employee_assignments_id_seq','timeclock_audit_log_id_seq','time_entry_audit_id_seq'] LOOP
+  FOREACH t IN ARRAY ARRAY['employees_id_seq','department_heads_id_seq','supervisor_employee_assignments_id_seq','pay_period_approvals_id_seq','time_entries_id_seq',
+      'time_change_requests_id_seq','leave_entries_id_seq','forced_lunch_setting_history_id_seq','forced_lunch_waiver_requests_id_seq','forced_lunch_waivers_id_seq',
+      'weekly_hours_cap_history_id_seq','departments_id_seq','portal_directory_sync_log_id_seq','timeclock_audit_log_id_seq','time_entry_audit_id_seq',
+      'time_punch_metadata_id_seq','weekly_cap_extra_hours_audit_id_seq','correction_requests_id_seq'] LOOP
     IF NOT has_sequence_privilege('timeclock_app','public.'||t,'USAGE') THEN RAISE EXCEPTION 'App role cannot allocate IDs on %',t; END IF;
   END LOOP;
-  IF NOT has_table_privilege('timeclock_app','public.time_entries','UPDATE') THEN RAISE EXCEPTION 'App role cannot correct punches'; END IF;
   IF has_table_privilege('timeclock_app','public.time_entries','DELETE,TRUNCATE') THEN RAISE EXCEPTION 'App role unexpectedly has physical DELETE or TRUNCATE on time_entries'; END IF;
-  FOREACH t IN ARRAY ARRAY['timeclock_audit_log','time_entry_audit'] LOOP
+  FOREACH t IN ARRAY ARRAY['timeclock_audit_log','time_entry_audit','time_punch_metadata','weekly_cap_extra_hours_audit'] LOOP
     IF has_any_column_privilege('timeclock_app','public.'||t,'UPDATE') OR has_table_privilege('timeclock_app','public.'||t,'DELETE,TRUNCATE') THEN
       RAISE EXCEPTION 'Audit history not append-only: %',t;
     END IF;

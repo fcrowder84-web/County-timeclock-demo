@@ -283,30 +283,36 @@ CREATE FUNCTION recurring_schema_ready() RETURNS boolean LANGUAGE sql STABLE SET
    AND (has_table_privilege(current_user,'public.recurring_employment_gaps','SELECT'))
    AND (has_table_privilege(current_user,'public.recurring_schedule_revisions','SELECT') AND has_table_privilege(current_user,'public.recurring_schedule_revisions','INSERT'))
    AND (has_table_privilege(current_user,'public.recurring_generation_reviews','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_reviews','INSERT') AND has_table_privilege(current_user,'public.recurring_generation_reviews','UPDATE'))
+   -- Mirror the existing-workflow matrix in recurring-production-preflight.sql.
+   AND has_schema_privilege(current_user,'public','USAGE')
    AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['employees','pay_period_approvals','time_entries','leave_entries','time_change_requests',
-      'forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers','weekly_hours_cap_history','weekly_cap_extra_hours','settings',
-      'timeclock_audit_log','time_entry_audit','department_heads','supervisor_employee_assignments']) AS required(name)
-      WHERE NOT has_table_privilege(current_user,'public.'||required.name,'SELECT'))
-   AND has_table_privilege(current_user,'public.pay_period_approvals','SELECT')
-   AND has_table_privilege(current_user,'public.pay_period_approvals','INSERT')
-   AND has_table_privilege(current_user,'public.pay_period_approvals','UPDATE')
-   AND has_sequence_privilege(current_user,'public.pay_period_approvals_id_seq','USAGE')
-   AND has_table_privilege(current_user,'public.employees','SELECT') AND has_table_privilege(current_user,'public.employees','UPDATE')
-   AND has_table_privilege(current_user,'public.time_change_requests','SELECT') AND has_table_privilege(current_user,'public.time_change_requests','INSERT') AND has_table_privilege(current_user,'public.time_change_requests','UPDATE')
-   AND has_table_privilege(current_user,'public.department_heads','SELECT') AND has_table_privilege(current_user,'public.department_heads','UPDATE')
-   AND has_table_privilege(current_user,'public.supervisor_employee_assignments','SELECT') AND has_table_privilege(current_user,'public.supervisor_employee_assignments','UPDATE') AND has_table_privilege(current_user,'public.supervisor_employee_assignments','INSERT')
-   AND has_table_privilege(current_user,'public.timeclock_audit_log','INSERT')
-   AND has_table_privilege(current_user,'public.time_entry_audit','INSERT')
+      'forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers','weekly_hours_cap_history','weekly_cap_extra_hours',
+      'settings','timeclock_audit_log','time_entry_audit','department_heads','supervisor_employee_assignments',
+      'departments','portal_directory_sync_log','time_punch_metadata','weekly_cap_extra_hours_audit','correction_requests']) AS required(name)
+       WHERE NOT has_table_privilege(current_user,'public.'||required.name,'SELECT'))
+   AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['employees','department_heads','supervisor_employee_assignments','pay_period_approvals','time_entries',
+      'time_change_requests','leave_entries','forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers',
+      'weekly_hours_cap_history','weekly_cap_extra_hours','settings','departments','portal_directory_sync_log']) AS required(name)
+       WHERE NOT has_table_privilege(current_user,'public.'||required.name,'UPDATE'))
+   AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['employees','department_heads','supervisor_employee_assignments','pay_period_approvals','time_entries',
+      'time_change_requests','leave_entries','forced_lunch_setting_history','forced_lunch_waiver_requests','forced_lunch_waivers',
+      'weekly_hours_cap_history','weekly_cap_extra_hours','settings','departments','portal_directory_sync_log',
+      'timeclock_audit_log','time_entry_audit','time_punch_metadata','weekly_cap_extra_hours_audit','correction_requests']) AS required(name)
+       WHERE NOT has_table_privilege(current_user,'public.'||required.name,'INSERT'))
+   AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['employees_id_seq','department_heads_id_seq','supervisor_employee_assignments_id_seq','pay_period_approvals_id_seq','time_entries_id_seq',
+      'time_change_requests_id_seq','leave_entries_id_seq','forced_lunch_setting_history_id_seq','forced_lunch_waiver_requests_id_seq','forced_lunch_waivers_id_seq',
+      'weekly_hours_cap_history_id_seq','departments_id_seq','portal_directory_sync_log_id_seq','timeclock_audit_log_id_seq','time_entry_audit_id_seq',
+      'time_punch_metadata_id_seq','weekly_cap_extra_hours_audit_id_seq','correction_requests_id_seq']) AS required(name)
+       WHERE NOT has_sequence_privilege(current_user,'public.'||required.name,'USAGE'))
    AND NOT has_table_privilege(current_user,'public.time_entries','DELETE,TRUNCATE')
-   AND NOT has_any_column_privilege(current_user,'public.timeclock_audit_log','UPDATE')
-   AND NOT has_table_privilege(current_user,'public.timeclock_audit_log','DELETE,TRUNCATE')
-   AND NOT has_any_column_privilege(current_user,'public.time_entry_audit','UPDATE')
-   AND NOT has_table_privilege(current_user,'public.time_entry_audit','DELETE,TRUNCATE')
-   AND has_sequence_privilege(current_user,'public.supervisor_employee_assignments_id_seq','USAGE')
-   AND has_sequence_privilege(current_user,'public.time_change_requests_id_seq','USAGE')
-   AND has_sequence_privilege(current_user,'public.time_entries_id_seq','USAGE')
-   AND has_sequence_privilege(current_user,'public.timeclock_audit_log_id_seq','USAGE')
-   AND has_sequence_privilege(current_user,'public.time_entry_audit_id_seq','USAGE')
+   AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['timeclock_audit_log','time_entry_audit','time_punch_metadata','weekly_cap_extra_hours_audit']) AS immutable(name)
+       WHERE has_any_column_privilege(current_user,'public.'||immutable.name,'UPDATE')
+          OR has_table_privilege(current_user,'public.'||immutable.name,'DELETE,TRUNCATE'))
+   AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['recurring_schedule_revisions','recurring_generation_days',
+       'recurring_generation_entries','recurring_coverage_acknowledgments','recurring_employment_gaps',
+       'recurring_coverage_changes','recurring_schema_version']) AS immutable(name)
+       WHERE has_any_column_privilege(current_user,'public.'||immutable.name,'UPDATE')
+          OR has_table_privilege(current_user,'public.'||immutable.name,'DELETE,TRUNCATE'))
    AND has_sequence_privilege(current_user,'public.recurring_schedule_revisions_id_seq','USAGE')
    AND has_sequence_privilege(current_user,'public.recurring_generation_days_id_seq','USAGE')
    AND has_sequence_privilege(current_user,'public.recurring_coverage_acknowledgments_id_seq','USAGE')
