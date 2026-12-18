@@ -2,7 +2,7 @@
 const crypto=require('crypto');
 const express=require('express');
 const {createMobilePairingStore}=require('../lib/mobile-pairing');
-const {normalizePermissions}=require('../lib/permissions');
+const {normalizePermissions,currentAuthorizationForUser}=require('../lib/permissions');
 const reviewerAuth=require('../lib/reviewer-auth');
 const {createReviewerRateLimit}=require('../lib/reviewer-rate-limit');
 const {clientAddress}=require('../lib/client-address');
@@ -221,24 +221,25 @@ function createAuthRouter({
       if(!portalToken) return res.status(400).json({error:'Portal token is required'});
       const payload=verifyPortalToken(portalToken,secret,{issuer:portalIssuer,audience:portalAudience});
       const synced=await syncPortalUser(payload);
-      const permissions=effectiveEmployeePermissions(synced.permissions);
-      if(!permissions.includes('access')&&!permissions.includes('app_admin')) return res.status(403).json({error:'TimeClock access has not been granted'});
-      const token=sessionStore.create(synced.user.id,permissions,{app_admin_scope:synced.appAdminScope,auth_source:'portal'});
       const user=await getUserById(synced.user.id);
+      if(!user||!user.active||user.is_active===false)return res.status(403).json({error:'TimeClock access has been removed'});
+      const {permissions,appAdminScope}=currentAuthorizationForUser(user,synced.permissions,synced.appAdminScope);
+      if(!permissions.includes('access')&&!permissions.includes('app_admin')) return res.status(403).json({error:'TimeClock access has not been granted'});
+      const token=sessionStore.create(user.id,permissions,{app_admin_scope:appAdminScope,auth_source:'portal'});
       delete user.pin;
       const trustDevice=req.body?.trust_device===true;
       const deviceCredential=trustDevice?issueTrustedDeviceCredential(user.id):null;
       await audit(user.id,'portal_sso_login','employee',user.id,{portal_user_id:payload.sub,permission_count:permissions.length,trusted_device:trustDevice});
-      return res.json({message:'Employee Portal login successful',token,device_credential:deviceCredential,user,permissions,app_admin_scope:synced.appAdminScope,auth_source:'portal'});
+      return res.json({message:'Employee Portal login successful',token,device_credential:deviceCredential,user,permissions,app_admin_scope:appAdminScope,auth_source:'portal'});
     }catch(err){
       console.error('Portal login error',err);
-      const status=[400,409,503].includes(err?.statusCode)
+      const status=[400,403,409,503].includes(err?.statusCode)
         ? err.statusCode
         : (err.name==='TokenExpiredError'||/token|signature|issuer|audience|algorithm/i.test(err.message)?401:500);
       return res.status(status).json({
         error:status===401
           ? 'Employee Portal login link is invalid or expired'
-          : [400,409,503].includes(status)
+          : [400,403,409,503].includes(status)
             ? err.message
             : 'Employee Portal login failed'
       });

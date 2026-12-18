@@ -41,7 +41,8 @@ function options(pool){return {
       async query(sql,args=[]){
         const q=compact(sql);queries.push({q,args});
         if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};
-        if(q.startsWith('SELECT * FROM time_change_requests WHERE id=$1 FOR UPDATE'))return {rows:[request]};
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
+        if(q.includes('FROM time_change_requests WHERE id=$1 FOR UPDATE'))return {rows:[request]};
         if(q.startsWith('SELECT id FROM time_entries')&&q.includes('clock_in::date')){
           assert.match(q,/clock_in::date=\$2::timestamp::date/);
           return {rows:[]};
@@ -83,7 +84,8 @@ function options(pool){return {
       async query(sql,args=[]){
         const q=compact(sql);queries.push({q,args});
         if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};
-        if(q.startsWith('SELECT * FROM time_change_requests WHERE id=$1 FOR UPDATE'))return {rows:[request]};
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
+        if(q.includes('FROM time_change_requests WHERE id=$1 FOR UPDATE'))return {rows:[request]};
         if(q.startsWith('UPDATE time_entries'))return {rows:[{id:41}]};
         if(q.startsWith('UPDATE time_change_requests'))return {rows:[{id:10}]};
         throw new Error('Unexpected denial SQL: '+q);
@@ -109,6 +111,7 @@ function options(pool){return {
       async query(sql,args=[]){
         const q=compact(sql);queries.push({q,args});
         if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
         if(q.startsWith('SELECT * FROM time_change_requests'))return {rows:[request]};
         if(q.startsWith('UPDATE time_entries'))return {rows:[{id:41}]};
         if(q.startsWith('UPDATE time_change_requests'))return {rows:[{...request,status:'withdrawn'}]};

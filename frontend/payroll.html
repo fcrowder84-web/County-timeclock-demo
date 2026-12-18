@@ -295,7 +295,7 @@
                 Refresh Summary
             </button>
 
-            <button id="exportButton" class="btn-export" onclick="exportPayrollCsv()">
+            <button id="exportButton" class="btn-export" onclick="exportPayrollCsv().catch(err=>showMessage(err.message,true))">
                 Export CSV
             </button>
 <button id="printTimecardsButton" class="btn-print" onclick="openPrintableTimecards()">
@@ -333,7 +333,8 @@
         </div>
     </div>
 
-    <script src="/timecard-summary-ui.js"></script>
+    <script src="/punch-ui.js?v=20261217-1"></script>
+    <script src="/timecard-summary-ui.js?v=20261217-1"></script>
     <script src="/safe-html.js"></script>
     <script>
         const apiBase = "/api";
@@ -738,6 +739,7 @@
                                     ${status.text}
                                 </span>
                                 ${row.calculation_warning ? '<span class="status-pill status-bad" role="alert">Hours calculation needs review</span>' : ''}
+                                ${row.recurring_conflict_dates?.length ? `<span class="status-pill status-bad" role="alert">Scheduled time needs review: ${esc(row.recurring_conflict_dates.join(', '))}</span>` : ''}
                             </td>
 
                             <td>
@@ -792,7 +794,7 @@
 
         function roundDailyMinutes(minutes) {
             const completedQuarters = Math.floor(minutes / 15) * 15;
-            return completedQuarters + (minutes % 15 > 5 ? 15 : 0);
+            return completedQuarters + (minutes % 15 >= 8 ? 15 : 0);
         }
 
         async function viewPayrollTimecard(employeeId) {
@@ -829,6 +831,7 @@
                     </div>
                 </div>
 
+                ${data.recurring_conflict_dates?.length ? `<p role="alert" style="color:#a12626;font-weight:bold">Scheduled time needs review: ${esc(data.recurring_conflict_dates.join(', '))}. Hours are provisional; correct before paying.</p>` : ''}
                 ${TimecardSummaryUi.render(data.timecard_summary)}
 
                 <table>
@@ -863,16 +866,16 @@
                         ? `<button class="btn-edit" onclick="editPayrollEntry(
                                 ${entry.id},
                                 '${entry.entry_date_iso}',
-                                '${entry.clock_in_time_24}',
+                                '${PunchUI.prefill(entry.clock_in,entry.clock_in_edit_time||entry.clock_in_time_24)}',
                                 '${entry.clock_out_date_iso || entry.entry_date_iso}',
-                                '${entry.clock_out_time_24 || ""}'
+                                '${PunchUI.prefill(entry.clock_out,entry.clock_out_edit_time||entry.clock_out_time_24)}'
                             )">Edit</button>`
                         : "View only";
 
                     html += `
                         <tr class="${dayClass} ${startClass}">
                             <td>${entry.entry_date}${entry.hours_worked == null ? '<br><strong style="color:#c0392b;">Correction Required</strong>' : ""}</td>
-                            <td>${entry.clock_in_time}</td>
+                            <td>${entry.clock_in_time}${entry.system_generated?' <small>SYSTEM GENERATED</small>':''}</td>
                             <td>${entry.hours_worked == null ? "MISSING" : (entry.clock_out_time || "Open")}</td>
                             <td>${entry.hours_worked == null ? "INCOMPLETE" : formatExactDuration(entry.hours_worked)}</td>
                             <td>${editButton}</td>
@@ -915,47 +918,15 @@
             document.getElementById("payrollTimecardModal").style.display = "flex";
         }
 
-        async function editPayrollEntry(
-            entryId,
-            clockInDate,
-            clockInTime,
-            clockOutDate,
-            clockOutTime
-        ) {
-            const newClockInDate = prompt("Clock In Date", clockInDate);
-            if (!newClockInDate) return;
-
-            const newClockInTime = prompt("Clock In Time (24hr)", clockInTime);
-            if (!newClockInTime) return;
-
-            const newClockOutDate = prompt("Clock Out Date", clockOutDate || "");
-            const newClockOutTime = prompt("Clock Out Time (24hr)", clockOutTime || "");
-            const reason = prompt("Reason for payroll edit:");
-            if (!reason) return;
-
-            const newClockOut = newClockOutDate && newClockOutTime
-                ? `${newClockOutDate} ${newClockOutTime}:00`
-                : null;
-
-            const response = await apiFetch(
-                `${apiBase}/supervisor/edit-time-entry`,
-                {
-                    method: "POST",
-                    body: JSON.stringify({
-                        time_entry_id: entryId,
-                        new_clock_in: `${newClockInDate} ${newClockInTime}:00`,
-                        new_clock_out: newClockOut,
-                        reason
-                    })
-                }
-            );
-            const data = await response.json();
-
-            showMessage(data.message || data.error, !!data.error);
-            if (response.ok) {
-                await loadPayrollSummary();
-                if (selectedEmployeeId) await viewPayrollTimecard(selectedEmployeeId);
-            }
+        async function editPayrollEntry(entryId, clockInDate, clockInTime, clockOutDate, clockOutTime) {
+            try {
+                const body = PunchUI.promptEdit(prompt,entryId,clockInDate,clockInTime,clockOutDate,clockOutTime,"Reason for edit:");
+                if (!body) return;
+                const response = await apiFetch(`${apiBase}/supervisor/edit-time-entry`,{method:"POST",body:JSON.stringify(body)});
+                const data = await response.json();
+                showMessage(data.message || data.error, !!data.error);
+                if (response.ok) { await loadPayrollSummary(); if (selectedEmployeeId) await viewPayrollTimecard(selectedEmployeeId); }
+            } catch (err) { showMessage(err.message,true); }
         }
 
         async function finalizeTimecard(employeeId) {
@@ -1019,7 +990,8 @@
             const response = await apiFetch(`${apiBase}/payroll/export-current-period`);
             if (!response.ok) {
                 const error = await response.json().catch(() => ({}));
-                throw new Error(error.error || "Unable to export payroll");
+                const details=Array.isArray(error.recurring_conflicts)?error.recurring_conflicts.map(x=>"Employee #"+x.employee_id+": "+x.dates.join(", ")).join("; "):"";
+                throw new Error((error.error || "Unable to export payroll")+(details?" — "+details:""));
             }
             const payload = await response.json();
             const rows = Array.isArray(payload?.rows) ? payload.rows : [];
@@ -1087,7 +1059,7 @@
                     const showDailyTotals = !firstPunchForDay.has(dayKey);
                     firstPunchForDay.add(dayKey);
                     csvRows.push([
-                        csvValue("PUNCH DETAIL"),
+                        csvValue(row.system_generated ? "SYSTEM GENERATED PUNCH DETAIL" : "PUNCH DETAIL"),
                         csvValue(row.employee_number),
                         csvValue(row.first_name),
                         csvValue(row.last_name),

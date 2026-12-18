@@ -18,11 +18,13 @@ async function editCard(card, permissions = ['edit_payroll_time']) {
       const q = String(sql).replace(/\s+/g, ' ');
       queries.push(q);
       if (['BEGIN', 'ROLLBACK', 'COMMIT'].includes(q)) return { rows: [] };
+      if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries'))return {rows:[{id:entry.employee_id}]};
       if (q.includes('FROM time_entries WHERE id=$1 AND deleted_at IS NULL FOR UPDATE')) return { rows: [entry] };
       if (q.includes('FROM time_entries') && q.includes('LIMIT 1') && q.includes('FOR UPDATE')) return { rows: [] };
       if (q.includes('FROM pay_period_approvals') && q.includes('source_period')) return { rows: [{ ...card, source_period: true, destination_period: true }] };
       if (q.includes('INSERT INTO time_entry_audit')) return { rows: [] };
       if (q.includes('UPDATE time_entries')) return { rows: [entry] };
+      if (q.startsWith('INSERT INTO timeclock_audit_log')) return { rows: [] };
       if (q.includes('UPDATE pay_period_approvals')) return { rows: [{ id: card.id }] };
       throw new Error(`Unexpected query: ${q}`);
     },
@@ -48,6 +50,8 @@ async function editCard(card, permissions = ['edit_payroll_time']) {
   const approved = { id: 11, status: 'supervisor_approved', supervisor_approved_at: '2026-10-19T09:00:00', supervisor_employee_id: 12 };
   let result = await editCard({ ...approved, employee_signed_at: '2026-10-18T17:00:00' });
   assert.strictEqual(result.res.statusCode, 200);
+  assert(result.queries.some(q=>q.includes('SET employee_signed_at=NULL')&&q.includes("status='open'")));
+  assert(result.queries.findIndex(q=>q.startsWith('INSERT INTO timeclock_audit_log'))<result.queries.findIndex(q=>q.startsWith('UPDATE pay_period_approvals')));
 
   result = await editCard({ ...approved, employee_signed_at: null, supervisor_override_reason: 'Employee unavailable' });
   assert.strictEqual(result.res.statusCode, 200);

@@ -53,7 +53,19 @@ async function fetchPortalAuthorization({
   return body;
 }
 
+// All authorization paths distinguish explicit removal from malformed data.
+function portalAuthorizationRevoked(record,portalId) {
+  const invalid=message=>Object.assign(new Error(message),{statusCode:503});
+  if(!record||String(record.portal_user_id||'').toLowerCase()!==String(portalId).toLowerCase()||
+      typeof record.exists!=='boolean')throw invalid('Portal returned an invalid employee authorization record');
+  if(record.exists===false)return true;
+  if(typeof record.is_active!=='boolean'||typeof record.timeclock_access!=='boolean')
+    throw invalid('Portal returned incomplete employee authorization flags');
+  return !record.is_active||!record.timeclock_access;
+}
+
 module.exports = {
+  portalAuthorizationRevoked,
   authorizationUrlFromDirectory,
   fetchPortalAuthorization,
 };

@@ -196,7 +196,7 @@
 
     <div class="topbar">
         <button class="btn-primary" onclick="loadTimecards()">Refresh</button>
-        <button class="btn-print" onclick="window.print()">Print / Save PDF</button>
+        <button id="printButton" class="btn-print" disabled onclick="printLoadedTimecards()">Print / Save PDF</button>
         <button class="btn-home" onclick="goHome()">Home</button>
     </div>
 
@@ -207,7 +207,12 @@
         const apiBase = "/api";
         const esc = SafeHtml.escape;
         const selectedPeriodStart = new URLSearchParams(window.location.search).get("periodStart") || null;
-        let loadedPeriodStart = selectedPeriodStart;
+        let loadedPeriodStart = null;
+        let printLoadId = 0;
+
+        function printLoadedTimecards() {
+            if (!document.getElementById("printButton").disabled && loadedPeriodStart) window.print();
+        }
 
         function withSelectedPeriod(url) {
             if (!selectedPeriodStart || !url.startsWith(apiBase)) return url;
@@ -307,7 +312,7 @@
         function punchList(entries) {
             const punches = [];
             entries.forEach(entry => {
-                if (entry.clock_in) punches.push(entry.clock_in);
+                if (entry.clock_in) punches.push(entry.clock_in+(entry.system_generated?' [SYSTEM GENERATED]':''));
                 punches.push(entry.clock_in_raw && entry.hours_worked == null ? "MISSING" : (entry.clock_out || "OPEN"));
             });
             return punches;
@@ -396,9 +401,20 @@
         }
 
         async function loadTimecards() {
+            const loadId=++printLoadId;
+            const container=document.getElementById("timecardsContainer");
+            const button=document.getElementById("printButton");
+            loadedPeriodStart=null;
+            button.disabled=true;
+            container.textContent="Loading payroll timecards…";
+            try {
             const response = await apiFetch(`${apiBase}/payroll/print-timecards`);
             const data = await response.json();
-            loadedPeriodStart = data.pay_period_start;
+            if(loadId!==printLoadId)return;
+            if(!response.ok){
+                const details=Array.isArray(data.recurring_conflicts)?data.recurring_conflicts.map(x=>'Employee #'+x.employee_id+': '+x.dates.join(', ')).join('; '):'';
+                throw new Error((data.error||'Unable to load payroll timecards')+(details?' — '+details:''));
+            }
             const grouped = groupByEmployee(data.rows);
             const allLeaves = data.leave_entries || [];
             let html = "";
@@ -430,7 +446,16 @@
                         </div>
                     </div>`;
             });
-            document.getElementById("timecardsContainer").innerHTML = html;
+            if(loadId!==printLoadId)return;
+            container.innerHTML=html;
+            loadedPeriodStart=data.pay_period_start;
+            button.disabled=false;
+            }catch(err){
+                if(loadId!==printLoadId)return;
+                loadedPeriodStart=null;
+                button.disabled=true;
+                container.textContent=err.message||"Unable to load payroll timecards";
+            }
         }
 
         loadTimecards();

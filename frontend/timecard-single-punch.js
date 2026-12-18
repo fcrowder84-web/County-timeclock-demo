@@ -30,7 +30,7 @@
     if(!r||r.status!=="pending")return[];
     const actual=actualPunchTimes();
     const events=[];
-    [r.requested_clock_in,r.requested_clock_out].forEach(v=>{
+    [r.requested_clock_in_instant||r.requested_clock_in,r.requested_clock_out_instant||r.requested_clock_out].forEach(v=>{
       if(!v)return;
       if(actual.some(a=>sameInstant(a,v)))return;
       if(events.some(e=>sameInstant(e.ts,v)))return;
@@ -93,7 +93,8 @@
     const note=prompt(selfApproval?"Note for your approval (optional):":"Supervisor note for approval (optional):")||"";
     try{
       if(isSinglePunchRequest(request)){
-        const data=await jsonOrError(await apiFetch(`${apiBase}/supervisor/approve-single-punch`,{method:"POST",body:JSON.stringify({request_id:Number(id),supervisor_note:note})}));
+        const data=await PunchUI.approveSingle(apiFetch,`${apiBase}/supervisor/approve-single-punch`,{request_id:Number(id),supervisor_note:note},prompt);
+        if(!data)return;
         showMessage(data.message||"Punch request approved");
       }else{
         const data=await jsonOrError(await apiFetch(`${apiBase}/supervisor/approve-change-request`,{method:"POST",body:JSON.stringify({request_id:Number(id),supervisor_note:note})}));

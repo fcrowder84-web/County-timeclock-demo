@@ -91,9 +91,9 @@ function rulePunchMs(value) {
 }
 
 function roundDailyMinutes(minutes) {
-  const safe = Math.max(0, Math.round(number(minutes)));
+  const safe = Math.max(0, number(minutes));
   const completedQuarters = Math.floor(safe / 15) * 15;
-  return completedQuarters + (safe % 15 > 5 ? 15 : 0);
+  return completedQuarters + (safe % 15 >= 8 ? 15 : 0);
 }
 
 function timestampMs(value) {
@@ -233,6 +233,7 @@ function summarizeTimecard({
       intervals: [],
     };
     state.hasWork = true;
+    if(entry.dst_unresolved){daily.set(day,state);continue;}
 
     const inMs = timestampMs(entry.clock_in);
     // A requested clock-out has not been approved and cannot become payable.
@@ -259,7 +260,7 @@ function summarizeTimecard({
       // Preserve hours-only/imported entries, but never trust a fallback
       // hours_worked value for an unresolved stale open punch. Some callers
       // derive that value using NOW(), which would otherwise keep accruing pay.
-      state.grossMinutes += durationMinutes(entry.hours_worked);
+      state.grossMinutes += Math.max(0, number(entry.hours_worked) * 60);
     }
     daily.set(day, state);
   }

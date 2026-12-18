@@ -1,6 +1,12 @@
 'use strict';
 
+const {invalidateApprovals,assertNoPendingPunchCorrections}=require('../lib/payroll-approval-lock');
+
 const express = require('express');
+const {summarizeTimecard}=require('../lib/timecard-summary');
+const {writeAudit}=require('../lib/audit-log');
+const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
+const {assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 const {
   FLOATING_HOLIDAY_POLICY,
   getHolidayCalendar,
@@ -66,6 +72,32 @@ function datesBetween(start, end, weekdaysOnly = false) {
   return result;
 }
 
+// Leave warnings have historically used gross work, before forced lunch.
+// Use the same per-punch rounding as payroll and keep that policy intact.
+async function loadDailyPaidHours(db, employeeId, date, excludeLeaveId=null) {
+  const {rows:[row]}=await db.query(
+    `SELECT now() AS as_of,
+       COALESCE(jsonb_agg(jsonb_build_object(
+         'entry_date_iso',to_char(clock_in,'YYYY-MM-DD'),
+         'clock_in',recurring_resolved_instant(clock_in,clock_in_instant),
+         'clock_out',recurring_resolved_instant(clock_out,clock_out_instant),
+         'dst_unresolved',recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
+           (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL)
+       )),'[]'::jsonb) AS entries,
+       COALESCE((SELECT SUM(quarter_hours) FROM leave_entries
+         WHERE employee_id=$1 AND leave_date=$2::date AND status IN ('pending','approved')
+           AND ($3::int IS NULL OR id<>$3)),0)::int AS leave_quarters
+      FROM time_entries WHERE employee_id=$1 AND deleted_at IS NULL
+        AND clock_in >= $2::date AND clock_in < ($2::date + INTERVAL '1 day')`,
+    [employeeId,date,excludeLeaveId],
+  );
+  if (row.entries.some(entry=>entry.dst_unresolved)) {
+    throw Object.assign(new Error('Verify ambiguous punch timestamps before changing paid leave'),{statusCode:409});
+  }
+  const summary=summarizeTimecard({payPeriodStart:date,entries:row.entries,asOf:row.as_of});
+  return {workedQuarterHours:Math.round((summary.days[0]?.gross_worked_hours||0)*4),existingLeaveQuarterHours:Number(row.leave_quarters)};
+}
+
 function assessDailyPaidHours({
   workedQuarterHours = 0,
   existingLeaveQuarterHours = 0,
@@ -110,7 +142,7 @@ function validateFloatingHolidayRequest(dates) {
   }
 }
 
-function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getRequestedPayPeriod, userHasAnyPermission }) {
+function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getRequestedPayPeriod, userHasAnyPermission, recurringReviewCheck=null }) {
   const router = express.Router();
 
   function canManageOthers(user) {
@@ -125,9 +157,9 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     }
   }
 
-  async function requireScopedCapability(user, employeeId, permissionKey, message='You cannot manage leave for this employee') {
+  async function requireScopedCapability(user, employeeId, permissionKey, message='You cannot manage leave for this employee',db=pool,options={}) {
     requireCapability(user, permissionKey, message);
-    if (!(await canAccessEmployee(user, employeeId, [permissionKey]))) {
+    if (!(await canAccessEmployee(user, employeeId, [permissionKey],db,options))) {
       const error = new Error(message);
       error.statusCode = 403;
       throw error;
@@ -156,7 +188,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     if(finalized.length){
       const canReopen=
         userHasAnyPermission(user,['reopen_timecard'])
-        && await canAccessEmployee(user,employeeId,['reopen_timecard']);
+        && await canAccessEmployee(user,employeeId,['reopen_timecard'],client,{lockActor:true});
       if(!canReopen){
         const error=new Error('Reopen permission is required before changing leave in a payroll-finalized timecard.');
         error.statusCode=403;
@@ -164,20 +196,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       }
     }
 
-    const ids=approvals.rows.map(row=>row.id);
-    if(ids.length){
-      await client.query(
-        `UPDATE pay_period_approvals
-            SET supervisor_approved_at=NULL,
-                supervisor_employee_id=NULL,
-                payroll_finalized_at=NULL,
-                payroll_finalized_by=NULL,
-                status=CASE WHEN employee_signed_at IS NULL THEN 'open' ELSE 'employee_submitted' END
-          WHERE id=ANY($1::int[])`,
-        [ids],
-      );
-    }
-    return ids;
+    return (await invalidateApprovals(client,approvals.rows,user.id)).map(row=>row.id);
   }
 
   router.get('/leave/types', requireUser, (_req, res) => res.json({ leave_types: LEAVE_TYPES }));
@@ -231,7 +250,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       const employeeId = Number(req.body.employee_id || req.user.id);
       const onBehalf = employeeId !== Number(req.user.id);
       if (onBehalf) {
-        await requireScopedCapability(req.user, employeeId, 'add_employee_leave');
+        await requireScopedCapability(req.user, employeeId, 'add_employee_leave',undefined,client);
       } else {
         requireCapability(req.user, 'request_leave', 'Request Leave permission required');
       }
@@ -276,6 +295,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       }
 
       await client.query('BEGIN');
+      await lockEmployeeMutation(client,employeeId);
+      if(onBehalf)await requireScopedCapability(req.user,employeeId,'add_employee_leave',undefined,client,{lockActor:true});
       const invalidatedApprovalIds=await invalidateApprovalsForDates(
         client,req.user,employeeId,dates,
       );
@@ -302,34 +323,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
 
       const dailyChecks = [];
       for (const date of dates) {
-        const totals = await client.query(
-          `SELECT
-             COALESCE(
-               FLOOR(SUM(EXTRACT(EPOCH FROM (COALESCE(clock_out,CASE WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - clock_in)) / 900))
-               + CASE
-                   WHEN MOD(ROUND(SUM(EXTRACT(EPOCH FROM (COALESCE(clock_out,CASE WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - clock_in)) / 60))::int, 15) > 5
-                   THEN 1 ELSE 0
-                 END,
-               0
-             )::int AS worked_quarters,
-             COALESCE((
-               SELECT SUM(quarter_hours)
-                 FROM leave_entries
-                WHERE employee_id=$1
-                  AND leave_date=$2::date
-                  AND status IN ('pending','approved')
-             ),0)::int AS leave_quarters
-             FROM time_entries
-            WHERE employee_id=$1
-              AND deleted_at IS NULL
-              AND clock_in >= $2::date
-              AND clock_in < ($2::date + INTERVAL '1 day')`,
-          [employeeId, date],
-        );
-
         const check = assessDailyPaidHours({
-          workedQuarterHours: Number(totals.rows[0].worked_quarters || 0),
-          existingLeaveQuarterHours: Number(totals.rows[0].leave_quarters || 0),
+          ...await loadDailyPaidHours(client,employeeId,date),
           proposedQuarterHours: quarterHours,
         });
         if (check.exceeds_standard_day) dailyChecks.push({ date, ...check });
@@ -396,6 +391,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
           daily_checks: dailyChecks,
           invalidated_approval_ids: invalidatedApprovalIds,
         },
+        client,
       );
 
       res.status(201).json({
@@ -421,6 +417,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     const client=await pool.connect();
     try {
       await client.query('BEGIN');
+      await lockEmployeeForRecord(client,'leave_entries',req.params.id);
       const existing=await client.query(
         'SELECT * FROM leave_entries WHERE id=$1 FOR UPDATE',
         [req.params.id],
@@ -436,7 +433,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         return res.status(409).json({error:'Only approved leave entries can be directly edited. Pending requests must be reviewed or voided.'});
       }
 
-      await requireScopedCapability(req.user,entry.employee_id,'add_employee_leave');
+      await requireScopedCapability(req.user,entry.employee_id,'add_employee_leave',undefined,client,{lockActor:true});
+      await requireScopedCapability(req.user,entry.employee_id,'void_employee_leave',undefined,client,{lockActor:true});
       requireCapability(req.user,'void_employee_leave','Void Employee Leave permission required');
 
       const reason=String(req.body?.reason||'').trim();
@@ -502,35 +500,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         ? entry.leave_date.toISOString().slice(0,10)
         : String(entry.leave_date).slice(0,10);
 
-      const totals=await client.query(
-        `SELECT
-           COALESCE(
-             FLOOR(SUM(EXTRACT(EPOCH FROM (COALESCE(clock_out,CASE WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - clock_in)) / 900))
-             + CASE
-                 WHEN MOD(ROUND(SUM(EXTRACT(EPOCH FROM (COALESCE(clock_out,CASE WHEN clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - clock_in)) / 60))::int,15)>5
-                 THEN 1 ELSE 0
-               END,
-             0
-           )::int AS worked_quarters,
-           COALESCE((
-             SELECT SUM(quarter_hours)
-               FROM leave_entries
-              WHERE employee_id=$1
-                AND leave_date=$2::date
-                AND id<>$3
-                AND status IN ('pending','approved')
-           ),0)::int AS leave_quarters
-         FROM time_entries
-        WHERE employee_id=$1
-          AND deleted_at IS NULL
-          AND clock_in >= $2::date
-          AND clock_in < ($2::date + INTERVAL '1 day')`,
-        [entry.employee_id,date,entry.id],
-      );
-
       const check=assessDailyPaidHours({
-        workedQuarterHours:Number(totals.rows[0]?.worked_quarters||0),
-        existingLeaveQuarterHours:Number(totals.rows[0]?.leave_quarters||0),
+        ...await loadDailyPaidHours(client,entry.employee_id,date,entry.id),
         proposedQuarterHours:quarterHours,
       });
       if(check.exceeds_standard_day&&!supervisorReviewedHours&&!overrideConfirmed){
@@ -595,7 +566,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         daily_hours_override:check.exceeds_standard_day,
         override_reason:overrideReason||null,
         invalidated_approval_ids:invalidatedApprovalIds,
-      });
+      },client);
       return res.json({message:'Leave entry updated',leave_entry:result.rows[0]});
     } catch(err) {
       await client.query('ROLLBACK').catch(()=>{});
@@ -612,7 +583,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     const client=await pool.connect();
     try {
       await client.query('BEGIN');
-      const existing = await client.query(
+      await lockEmployeeForRecord(client,'leave_entries',req.params.id);
+      const existing=await client.query(
         'SELECT * FROM leave_entries WHERE id=$1 FOR UPDATE',
         [req.params.id],
       );
@@ -629,13 +601,13 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       const reviewingOwnLeave = Number(entry.employee_id) === Number(req.user.id);
       if (reviewingOwnLeave) {
         requireCapability(req.user, 'approve_own_leave', 'Approve Own Leave permission required');
-        if (!(await canAccessEmployee(req.user,entry.employee_id,['approve_leave']))) {
+        if (!(await canAccessEmployee(req.user,entry.employee_id,['approve_leave'],client,{lockActor:true}))) {
           const error=new Error('You cannot approve your own leave with the current role');
           error.statusCode=403;
           throw error;
         }
       } else {
-        await requireScopedCapability(req.user, entry.employee_id, 'approve_leave');
+        await requireScopedCapability(req.user, entry.employee_id, 'approve_leave',undefined,client,{lockActor:true});
       }
 
       const status = String(req.body.status || '').toLowerCase();
@@ -673,7 +645,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         employee_id: entry.employee_id,
         review_note: note,
         invalidated_approval_ids:invalidatedApprovalIds,
-      });
+      },client);
       return res.json({ message: `Leave ${status}`, leave_entry: result.rows[0] });
     } catch (err) {
       await client.query('ROLLBACK').catch(()=>{});
@@ -687,7 +659,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
     const client=await pool.connect();
     try {
       await client.query('BEGIN');
-      const existing = await client.query(
+      await lockEmployeeForRecord(client,'leave_entries',req.params.id);
+      const existing=await client.query(
         'SELECT * FROM leave_entries WHERE id=$1 FOR UPDATE',
         [req.params.id],
       );
@@ -710,7 +683,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         auditAction='withdraw_leave';
       }else{
         // Approved leave requires scoped management authority, including for its owner.
-        await requireScopedCapability(req.user,entry.employee_id,'void_employee_leave');
+        await requireScopedCapability(req.user,entry.employee_id,'void_employee_leave',undefined,client,{lockActor:true});
         archivedStatus='voided';
         auditAction='void_leave';
       }
@@ -752,7 +725,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         status:archivedStatus,
         reason,
         invalidated_approval_ids:invalidatedApprovalIds,
-      });
+      },client);
       return res.json({
         message: archivedStatus==='withdrawn' ? 'Leave request withdrawn' : 'Leave entry voided',
         leave_entry:result.rows[0],
@@ -779,7 +752,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       await client.query('BEGIN');
 
       // Serialize on-behalf signing with a normal clock-in for this employee.
-      await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE', [employeeId]);
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [employeeId]);
+      await requireScopedCapability(req.user,employeeId,'submit_employee_timecard',undefined,client,{lockActor:true});
 
       const approvalResult=await client.query(
         `SELECT *
@@ -796,7 +770,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       if(existingApproval?.payroll_finalized_at||existingApproval?.status==='payroll_finalized'){
         const canReopen=
           userHasAnyPermission(req.user,['reopen_timecard'])
-          && await canAccessEmployee(req.user,employeeId,['reopen_timecard']);
+          && await canAccessEmployee(req.user,employeeId,['reopen_timecard'],client,{lockActor:true});
         if(!canReopen){
           await client.query('ROLLBACK');
           return res.status(403).json({error:'Reopen permission is required for a payroll-finalized timecard.'});
@@ -818,27 +792,37 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         return res.status(400).json({ error: 'Clock out the employee before completing the timecard' });
       }
 
-      const result = await client.query(
-        `INSERT INTO pay_period_approvals(
-           employee_id,pay_period_start,pay_period_end,employee_signed_at,status
-         ) VALUES($1,$2,$3,NOW(),'employee_submitted')
-         ON CONFLICT(employee_id,pay_period_start,pay_period_end)
-         DO UPDATE SET employee_signed_at=NOW(),
-                       supervisor_approved_at=NULL,
-                       supervisor_employee_id=NULL,
-                       payroll_finalized_at=NULL,
-                       payroll_finalized_by=NULL,
-                       status='employee_submitted'
-         RETURNING *`,
-        [employeeId, period.pay_period_start, period.pay_period_end],
-      );
+      await assertNoPendingPunchCorrections(client,employeeId,period);
+      await assertRecurringReadyForSignoff(recurringReviewCheck,client,employeeId,period);
+      // The employee lock and locked approval serialize update or insert;
+      // the migration also enforces a unique employee/period key.
+      const result = existingApproval
+        ? await client.query(
+          `UPDATE pay_period_approvals
+              SET employee_signed_at=NOW(),
+                  supervisor_approved_at=NULL,
+                  supervisor_employee_id=NULL,
+                  supervisor_override_reason=NULL,
+                  payroll_finalized_at=NULL,
+                  payroll_finalized_by=NULL,
+                  status='employee_submitted'
+            WHERE id=$1 RETURNING *`,
+          [existingApproval.id],
+        )
+        : await client.query(
+          `INSERT INTO pay_period_approvals(
+             employee_id,pay_period_start,pay_period_end,employee_signed_at,status
+           ) VALUES($1,$2,$3,NOW(),'employee_submitted') RETURNING *`,
+          [employeeId, period.pay_period_start, period.pay_period_end],
+        );
 
-      await client.query('COMMIT');
-      await audit(req.user.id, 'submit_timecard_on_behalf', 'employee', employeeId, {
+      await writeAudit(client,req.user.id,'submit_timecard_on_behalf','employee',employeeId,{
         ...period,
         reason: String(req.body.reason || '').trim() || null,
         reopened_finalized_timecard:Boolean(existingApproval?.payroll_finalized_at),
+        previous_approval:existingApproval,
       });
+      await client.query('COMMIT');
       return res.json({
         message: 'Timecard completed on behalf of employee and sent for supervisor review',
         approval: result.rows[0],
