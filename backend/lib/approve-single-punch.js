@@ -81,17 +81,30 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
             FOR UPDATE`,
           [request.employee_id, requestId, punchAt],
         );
-        const candidates = companionResult.rows.map(row => ({row,event:punchEvent(row)}))
-          .filter(({event}) => +event.instant !== +punch.instant)
-          .sort((a,b) => Math.abs(a.event.instant-punch.instant)-Math.abs(b.event.instant-punch.instant) || a.row.id-b.row.id);
-        if (companionId === null && candidates.length > 1) {
+        const candidates=[];
+        const unresolved=[];
+        const duplicates=[];
+        for (const row of companionResult.rows) {
+          let event;
+          try { event=punchEvent(row); }
+          catch(error) {
+            if(![400,409].includes(error.statusCode))throw error;
+            unresolved.push(row.id);
+            continue;
+          }
+          if(+event.instant===+punch.instant)duplicates.push(row.id);
+          else candidates.push({row,event});
+        }
+        candidates.sort((a,b)=>Math.abs(a.event.instant-punch.instant)-Math.abs(b.event.instant-punch.instant)||a.row.id-b.row.id);
+        if (companionId === null && candidates.length && companionResult.rows.length > 1) {
           await client.query('ROLLBACK');
           return res.status(409).json({code:'COMPANION_SELECTION_REQUIRED',error:'Select the intended companion punch; no requests have been approved.',
+            unresolved_request_ids:unresolved,duplicate_request_ids:duplicates,
             candidates:candidates.map(({row,event})=>({request_id:row.id,timestamp:event.timestamp,instant:event.instant.toISOString(),distance_minutes:Math.abs(event.instant-punch.instant)/60000}))});
         }
         const selected = companionId === null ? candidates[0] : candidates.find(({row})=>Number(row.id)===companionId);
-        if (companionId !== null && !selected) throw Object.assign(new Error('Companion selection changed; refresh and review the requests again.'),{statusCode:409});
-        if (!selected && companionResult.rows.length) throw Object.assign(new Error('Duplicate punch times require review.'),{statusCode:409});
+        if (companionId !== null && !selected) throw Object.assign(new Error('Companion selection changed or is unresolved; refresh and review the requests again.'),{statusCode:409});
+        if (!selected && companionResult.rows.length) throw Object.assign(new Error('Unverified or duplicate punch times require separate review.'),{statusCode:409});
         const companion = selected?.row;
         if (companion) {
           const pair = [punch,selected.event].sort((a,b)=>a.instant-b.instant);

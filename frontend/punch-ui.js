@@ -35,7 +35,9 @@
     let {response,data}=await send(body);
     if(response.status===409&&data.code==='COMPANION_SELECTION_REQUIRED'){
       const options=data.candidates||[];
-      const choice=promptFn('Select the companion request ID. Both punches will be approved together.\n'+options.map(c=>'#'+c.request_id+' — '+c.timestamp.slice(0,10)+' '+explicitEastern(c.instant)+' ('+c.distance_minutes+' min apart)').join('\n'),'');
+      const separate=[...(data.unresolved_request_ids||[]),...(data.duplicate_request_ids||[])];
+      const notice=separate.length?' Requests '+separate.map(id=>'#'+id).join(', ')+' require separate review and will stay pending.':'';
+      const choice=promptFn('Select the companion request ID. Both punches will be approved together.'+notice+'\n'+options.map(c=>'#'+c.request_id+' — '+c.timestamp.slice(0,10)+' '+explicitEastern(c.instant)+' ('+c.distance_minutes+' min apart)').join('\n'),'');
       if(choice===null||!choice.trim())return null;
       const selected=options.find(c=>String(c.request_id)===choice.trim());
       if(!selected)throw new Error('Choose one of the displayed request IDs.');

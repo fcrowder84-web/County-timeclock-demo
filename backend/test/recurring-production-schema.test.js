@@ -960,6 +960,37 @@ async function main(){
       }
     }
 
+    // A legacy ambiguous sibling and duplicate instant cannot silently be
+    // paired, nor may they block an explicitly selected verified companion.
+    {
+      await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1308,'Fixture','Mixed companion',10)");
+      const employee=createEmployeeRouter(shared);
+      const actor={id:1,role:'admin',app_admin_scope:'all',permissions:['app_admin']};
+      const call=async(path,user,body)=>{const res=makeRes();await route(employee,'post',path)({user,body},res);return res;};
+      const legacy=(await owner.query("ALTER TABLE time_change_requests DISABLE TRIGGER recurring_validate_request_order; INSERT INTO time_change_requests(employee_id,requested_clock_in,status,employee_reason) VALUES(1308,'2026-11-01 01:35','pending','Pre-migration fixture') RETURNING id"));
+      const legacyId=legacy[1].rows[0].id;
+      await owner.query('ALTER TABLE time_change_requests ENABLE TRIGGER recurring_validate_request_order');
+      const ids=[];
+      for(const requested_punch of ['2026-11-01 01:20-04:00','2026-11-01 01:40-05:00']){
+        const res=await call('/employee/request-time-change',{id:1308},{requested_punch,employee_reason:'Verified fixture'});
+        assert.equal(res.statusCode,200,JSON.stringify(res.body));ids.push(res.body.request_id);
+      }
+      const duplicate=(await owner.query("INSERT INTO time_change_requests(employee_id,requested_clock_in,requested_clock_in_instant,status,employee_reason) VALUES(1308,'2026-11-01 01:20','2026-11-01 05:20Z','pending','Duplicate fixture') RETURNING id")).rows[0].id;
+      const approve=body=>call('/supervisor/approve-single-punch',actor,body);
+      const choose=await approve({request_id:ids[0]});
+      assert.equal(choose.statusCode,409);assert.equal(choose.body.code,'COMPANION_SELECTION_REQUIRED');
+      assert.deepEqual(choose.body.candidates.map(c=>c.request_id),[ids[1]]);
+      assert.deepEqual(choose.body.unresolved_request_ids,[legacyId]);
+      assert.deepEqual(choose.body.duplicate_request_ids,[duplicate]);
+      for(const invalidId of [legacyId,duplicate,-1]){
+        assert((await approve({request_id:ids[0],companion_request_id:invalidId})).statusCode>=400);
+      }
+      const selected=await Promise.all([1,2].map(()=>approve({request_id:ids[0],companion_request_id:ids[1]})));
+      assert.deepEqual(selected.map(row=>row.statusCode).sort(),[200,409]);
+      assert.equal((await owner.query("SELECT count(*)::int n FROM time_entries WHERE employee_id=1308")).rows[0].n,1);
+      assert.equal((await owner.query("SELECT count(*)::int n FROM time_change_requests WHERE id=ANY($1::int[]) AND status='pending'",[[legacyId,duplicate]])).rows[0].n,2);
+    }
+
     // Assignment mutations and mandatory audit records are indivisible.
     {
       const team=createTeamStructureRouter({...shared,canManageTeamStructure:async()=>true});
