@@ -949,6 +949,13 @@ async function main(){
       assert.equal(edit.statusCode,409,JSON.stringify(edit.body));
       assert.equal(edit.body.daily_checks[0].worked_hours,8);
       assert.equal((await loadExtraHoursSummary(app,1303,past)).summary.days.find(row=>row.work_date==='2026-10-26').gross_worked_hours,8);
+      const payroll=createPayrollRouter({...shared,canAccessEmployee:async(_user,employeeId)=>Number(employeeId)===1303,recurringConflictCheck:recurringConflictDays});
+      for(const path of ['/payroll/export-current-period','/payroll/print-timecards']){
+        const output=makeRes();await route(payroll,'get',path)({user:staff},output);
+        assert.equal(output.statusCode,200,JSON.stringify(output.body));
+        const day=output.body.timecard_summaries[1303].days.find(row=>row.work_date==='2026-10-26');
+        assert.equal(day.gross_worked_hours,8);
+      }
     }
 
     // Self-void and whole-entry void preserve the exact verified occurrence.
