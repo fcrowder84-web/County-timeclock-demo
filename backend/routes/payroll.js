@@ -117,6 +117,18 @@ async function finalizationState(db,employeeId,period,{lock=false,recurringConfl
   return {approval,blockers};
 }
 
+// A payroll output must never count a punch twice, even if the schema is
+// unexpectedly missing its approval uniqueness constraint. A repeated
+// employee/null entry also indicates an ambiguous approval-only row.
+function assertUniquePayrollRows(rows) {
+  const seen=new Set();
+  for(const row of rows){
+    const key=JSON.stringify([String(row.employee_id),row.time_entry_id==null?null:String(row.time_entry_id)]);
+    if(seen.has(key)) throw Object.assign(new Error('Payroll output blocked: duplicate approval or punch rows require review.'),{statusCode:409});
+    seen.add(key);
+  }
+}
+
 async function assertRecurringOutputReady(db,employeeIds,period,check){
   if(!check)return;
   const conflicts=[];
@@ -303,6 +315,7 @@ function createPayrollRouter({
         const rows=await filterRowsByScope(
           result.rows,'employee_id',req.user,'export_payroll',canAccessEmployee,db,
         );
+        assertUniquePayrollRows(rows);
         const employeeIds=[...new Set(rows.map(row=>Number(row.employee_id)).filter(Number.isInteger))];
         await assertRecurringOutputReady(db,employeeIds,period,recurringConflictCheck);
         let leaveRows=[];
@@ -474,6 +487,7 @@ function createPayrollRouter({
         const rows=await filterRowsByScope(
           result.rows,'employee_id',req.user,'view_payroll_records',canAccessEmployee,db,
         );
+        assertUniquePayrollRows(rows);
         const employeeIds=[...new Set(rows.map(row=>Number(row.employee_id)).filter(Number.isInteger))];
         await assertRecurringOutputReady(db,employeeIds,period,recurringConflictCheck);
         let leaveRows=[];

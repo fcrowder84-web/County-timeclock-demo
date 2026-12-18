@@ -116,3 +116,10 @@ On Node.js 24.14.1, `npm test` in backend and both PostgreSQL integration script
 4. Confirm the official 2027 county holiday calendar, historical employment gaps and review queue completeness with payroll staff. Exercise a county-sized synthetic backlog and the disabled-generation pilot before considering activation. Keep `RECURRING_GENERATION_ENABLED` disabled until the separate activation decision.
 
 The draft was tested with synthetic data. Production infrastructure, production database state, issued payroll artifacts and installed mobile binaries were not accessed or independently verified. Merge, deployment, production migration and automatic generation remain pending separate approval.
+
+## Ninth review remediation — duplicate payroll approval protection
+
+- The unreleased migration enforces a unique employee/pay-period approval key; read-only preflight and migration reject preexisting duplicates without changing approval history. Runtime readiness detects missing or incompatible uniqueness. A previously installed draft schema without this constraint is not ready; rebuild disposable staging from the original schema before testing.
+- Both payroll print and export reject duplicate punch or approval-only rows before computing totals or returning output. Regression coverage introduces synthetic historical duplicates, checks atomic migration refusal, races two application-role inserts, and tests both actual output handlers with deliberately missing schema protection.
+- If preflight finds duplicates, stop deployment. Under a separately approved, backed-up payroll reconciliation procedure, inventory employee/period approval IDs, signatures, supervisor approvals and finalization evidence; preserve every superseded record and audit the resolution before rerunning preflight. Do not automatically delete rows or select the latest approval. Reconcile historical printed/exported totals with issued payroll.
+- Other staging, mobile device, Docker, Portal, ingress, rollback and generation activation gates remain unchanged. Automatic generation remains disabled.

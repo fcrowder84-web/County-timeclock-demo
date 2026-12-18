@@ -794,8 +794,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
 
       await assertNoPendingPunchCorrections(client,employeeId,period);
       await assertRecurringReadyForSignoff(recurringReviewCheck,client,employeeId,period);
-      // The repository schema does not require a unique employee/period key.
-      // The employee lock and locked approval above serialize update or insert.
+      // The employee lock and locked approval serialize update or insert;
+      // the migration also enforces a unique employee/period key.
       const result = existingApproval
         ? await client.query(
           `UPDATE pay_period_approvals

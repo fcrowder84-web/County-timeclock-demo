@@ -15,6 +15,14 @@ actual_signature text;
 BEGIN
   SELECT schema_signature INTO previous_signature FROM recurring_schema_version WHERE version=2;
   IF previous_signature IS NULL THEN
+-- No historical approval may be silently selected or removed. The constraint
+-- is installed under a bounded table lock and also prevents concurrent duplicates.
+BEGIN
+  ALTER TABLE pay_period_approvals ADD CONSTRAINT pay_period_approvals_employee_period_unique
+    UNIQUE (employee_id,pay_period_start,pay_period_end);
+EXCEPTION WHEN unique_violation THEN
+  RAISE EXCEPTION 'Duplicate pay-period approvals require audited reconciliation before migration' USING ERRCODE='23505';
+END;
 CREATE TABLE recurring_schedule_revisions (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   employee_id integer NOT NULL REFERENCES employees(id),
@@ -266,7 +274,8 @@ SELECT md5(jsonb_build_object(
       WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests','time_entry_audit')) AND a.attnum>0 AND NOT a.attisdropped),
     'constraints',(SELECT jsonb_agg(jsonb_build_array(c.relname,k.conname,pg_get_constraintdef(k.oid)) ORDER BY c.relname,k.conname)
       FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests','time_entry_audit'))),
+      WHERE n.nspname='public' AND (c.relname LIKE 'recurring_%' OR c.relname IN ('time_entries','time_change_requests','time_entry_audit')
+        OR (c.relname='pay_period_approvals' AND k.conname='pay_period_approvals_employee_period_unique'))),
     'indexes',(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes WHERE schemaname='public' AND tablename LIKE 'recurring_%'),
     'triggers',(SELECT jsonb_agg(jsonb_build_array(tgname,pg_get_triggerdef(oid),tgenabled) ORDER BY tgname) FROM pg_trigger WHERE tgname LIKE 'recurring_%'),
     'functions',(SELECT jsonb_agg(jsonb_build_array(proname,pg_get_functiondef(p.oid),proacl::text) ORDER BY proname) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND proname LIKE 'recurring_%')
@@ -275,6 +284,9 @@ $signature$;
 GRANT SELECT ON recurring_schema_version TO timeclock_app;
 CREATE FUNCTION recurring_schema_ready() RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $ready$
  SELECT COALESCE((SELECT schema_signature=public.recurring_schema_signature() FROM public.recurring_schema_version WHERE version=2),false)
+   AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.pay_period_approvals'::regclass
+      AND conname='pay_period_approvals_employee_period_unique' AND contype='u' AND convalidated AND NOT condeferrable
+      AND pg_get_constraintdef(oid)='UNIQUE (employee_id, pay_period_start, pay_period_end)')
    AND (has_table_privilege(current_user,'public.time_entries','SELECT') AND has_table_privilege(current_user,'public.time_entries','INSERT') AND has_table_privilege(current_user,'public.time_entries','UPDATE'))
    AND (has_table_privilege(current_user,'public.recurring_generation_days','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_days','INSERT'))
    AND (has_table_privilege(current_user,'public.recurring_generation_entries','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_entries','INSERT'))
@@ -318,6 +330,11 @@ CREATE FUNCTION recurring_schema_ready() RETURNS boolean LANGUAGE sql STABLE SET
    AND has_sequence_privilege(current_user,'public.recurring_coverage_acknowledgments_id_seq','USAGE')
    AND (has_table_privilege(current_user,'public.recurring_generation_scan_cursor','SELECT') AND has_table_privilege(current_user,'public.recurring_generation_scan_cursor','INSERT') AND has_table_privilege(current_user,'public.recurring_generation_scan_cursor','UPDATE'));
 $ready$;
+  END IF;
+  IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.pay_period_approvals'::regclass
+      AND conname='pay_period_approvals_employee_period_unique' AND contype='u' AND convalidated AND NOT condeferrable
+      AND pg_get_constraintdef(oid)='UNIQUE (employee_id, pay_period_start, pay_period_end)') THEN
+    RAISE EXCEPTION 'Payroll approval uniqueness constraint missing or incompatible; do not deploy';
   END IF;
   SELECT public.recurring_schema_signature() INTO actual_signature;
   IF previous_signature IS NULL THEN

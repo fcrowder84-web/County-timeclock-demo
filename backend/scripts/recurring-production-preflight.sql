@@ -1,4 +1,4 @@
--- Schema/privilege validation only. No employee rows or credentials are read.
+-- Read-only schema, privilege and duplicate approval key validation. No credentials are read.
 -- Execute as the existing database owner, with psql -v ON_ERROR_STOP=1.
 BEGIN READ ONLY;
 SET LOCAL statement_timeout='10s';
@@ -63,6 +63,10 @@ BEGIN
   WHERE NOT EXISTS(SELECT 1 FROM information_schema.columns c WHERE c.table_schema='public'
     AND c.table_name=v.table_name AND c.column_name=v.column_name AND c.data_type=v.data_type);
   IF missing IS NOT NULL THEN RAISE EXCEPTION 'Missing or incompatible columns: %',missing; END IF;
+  IF EXISTS (SELECT 1 FROM public.pay_period_approvals
+      GROUP BY employee_id,pay_period_start,pay_period_end HAVING count(*)>1) THEN
+    RAISE EXCEPTION 'Duplicate pay-period approvals require audited reconciliation before migration' USING ERRCODE='23505';
+  END IF;
   IF NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='timeclock_audit_log' AND column_name='actor_employee_id' AND is_nullable='YES') THEN
     RAISE EXCEPTION 'System generation audit requires nullable actor_employee_id';
   END IF;

@@ -54,6 +54,23 @@ async function main(){
     await owner.query(read('backend/scripts/recurring-production-preflight.sql'));
     const migration=read('backend/scripts/recurring-schedules-migration.sql');
     await assert.rejects(owner.query('SELECT recurring_schema_ready()'),e=>e.code==='42883');
+    // Existing duplicates must block preflight AND migration without deleting
+    // either approval or leaving a partially installed migration.
+    const legacyDuplicates=await owner.query(`INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status)
+      VALUES(3,'2026-09-07','2026-09-20','open'),(3,'2026-09-07','2026-09-20','employee_submitted') RETURNING id`);
+    const duplicateCheck=await owner.connect();
+    try {
+      for(const sql of [read('backend/scripts/recurring-production-preflight.sql'),migration]){
+        await assert.rejects(duplicateCheck.query(sql),e=>e.code==='23505'&&/Duplicate pay-period approvals/.test(e.message));
+        await duplicateCheck.query('ROLLBACK');
+      }
+      const untouched=await duplicateCheck.query('SELECT id,status FROM pay_period_approvals WHERE id=ANY($1::int[]) ORDER BY id',[legacyDuplicates.rows.map(r=>r.id)]);
+      assert.deepEqual(untouched.rows.map(r=>r.status),['open','employee_submitted']);
+      assert.equal((await duplicateCheck.query("SELECT to_regclass('public.recurring_schema_version') AS present")).rows[0].present,null);
+      // Remove only the synthetic fixture; production reconciliation is manual.
+      await duplicateCheck.query('DELETE FROM pay_period_approvals WHERE id=ANY($1::int[])',[legacyDuplicates.rows.map(r=>r.id)]);
+    }finally{await duplicateCheck.query('ROLLBACK');duplicateCheck.release();}
+
     const lockHolder=await owner.connect(),migrationClient=await owner.connect();
     try{
       await lockHolder.query('BEGIN');
@@ -84,6 +101,14 @@ async function main(){
     assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
     await owner.query('ALTER TABLE recurring_generation_days DROP COLUMN readiness_drift');
     assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
+    // Competing writes on separate application-role connections must not
+    // create two approvals for the same employee/period.
+    const raceSql="INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status) VALUES(3,'2026-09-07','2026-09-20','open')";
+    const race=await Promise.allSettled([app.query(raceSql),app.query(raceSql)]);
+    assert.equal(race.filter(r=>r.status==='fulfilled').length,1);
+    assert.equal(race.find(r=>r.status==='rejected').reason.code,'23505');
+    assert.equal((await owner.query("SELECT count(*)::int n FROM pay_period_approvals WHERE employee_id=3 AND pay_period_start='2026-09-07'")).rows[0].n,1);
+    await owner.query("DELETE FROM pay_period_approvals WHERE employee_id=3 AND pay_period_start='2026-09-07'");
     // Effective privileges, including inherited grants, must be checked.
     await owner.query('REVOKE USAGE ON SEQUENCE time_entry_audit_id_seq FROM timeclock_app');
     assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
@@ -154,6 +179,24 @@ async function main(){
       assert.equal(result.statusCode,200,JSON.stringify(result.body));
       assert(result.body.rows.some(r=>Number(r.employee_id)===2&&r.system_generated),'Generated provenance must reach payroll outputs');
     }
+    // Deliberately simulate missing constraint and duplicate legacy data.
+    // Actual print/export handlers must fail closed, even in unhealthy schema.
+    await owner.query('ALTER TABLE pay_period_approvals DROP CONSTRAINT pay_period_approvals_employee_period_unique');
+    assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
+    const outputDuplicates=await owner.query(`INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status)
+      VALUES(2,'2026-11-16','2026-11-29','open'),(2,'2026-11-16','2026-11-29','open') RETURNING id`);
+    try{
+      for(const url of ['/payroll/export-current-period','/payroll/print-timecards']){
+        const blocked=await output(url);
+        assert.equal(blocked.statusCode,409,JSON.stringify(blocked.body));
+        assert.match(blocked.body.error,/duplicate approval or punch rows/);
+        assert(!blocked.body.rows&&!blocked.body.timecard_summaries);
+      }
+    }finally{
+      await owner.query('DELETE FROM pay_period_approvals WHERE id=ANY($1::int[])',[outputDuplicates.rows.map(r=>r.id)]);
+      await owner.query('ALTER TABLE pay_period_approvals ADD CONSTRAINT pay_period_approvals_employee_period_unique UNIQUE(employee_id,pay_period_start,pay_period_end)');
+    }
+    assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
     const pending=await owner.query(`INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id) VALUES(2,'2026-11-18','vacation',32,'pending',1) RETURNING id`);
     const leaveApprovalRouter=createLeaveRouter({pool:app,requireUser:noAuth,audit:async()=>{},canAccessEmployee:async()=>true,getRequestedPayPeriod:async()=>period,userHasAnyPermission:()=>true});
     const approvalRes=response();

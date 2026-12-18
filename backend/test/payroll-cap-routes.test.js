@@ -17,12 +17,12 @@ function response() {
     json(body) { this.body = body; return this; } };
 }
 
-async function run(history) {
+async function run(history, inputRows=rows, expectDuplicate=false) {
   const queries = [];
   const pool = { async query(sql, args = []) {
     const q = String(sql).replace(/\s+/g, ' ');
     queries.push(q);
-    if (q.includes('FROM employees e')) return { rows };
+    if (q.includes('FROM employees e')) return { rows: inputRows };
     if (q.includes('FROM leave_entries')) return { rows: [] };
     if (q.includes('FROM forced_lunch_setting_history')) return { rows: [] };
     if (q.includes('FROM forced_lunch_waivers')) return { rows: [] };
@@ -39,6 +39,12 @@ async function run(history) {
     const handler = router.stack.find(layer => layer.route?.path === path).route.stack.at(-1).handle;
     const res = response();
     await handler({ user: { id: 2 }, query: {} }, res);
+    if(expectDuplicate){
+      assert.strictEqual(res.statusCode,409,path);
+      assert.match(res.body.error,/duplicate approval or punch rows/);
+      assert(!res.body.rows&&!res.body.timecard_summaries);
+      continue;
+    }
     assert.strictEqual(res.statusCode, 200, `${path}: ${JSON.stringify(res.body)}`);
     assert(queries.some(q => q.includes('FROM weekly_hours_cap_history')));
     assertSummary(path, res.body.timecard_summaries[7]);
@@ -60,6 +66,8 @@ function assertSummary(path, summary) {
     { effective_date_iso: '2026-09-28', weekly_hours_cap: 40 },
     { effective_date_iso: '2026-10-12', weekly_hours_cap: 32 },
   ]);
+  await run([], [rows[0],rows[0]], true);
+  await run([], [{...rows[0],time_entry_id:null},{...rows[0],time_entry_id:null}], true);
   console.log('payroll cap route tests: PASS');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
