@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const {writePunchAudit}=require('../lib/punch-audit');
 const {lockEmployeeMutation}=require('../lib/employee-mutation-lock');
 const {visibleRecurringConflictDays,assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 const { canEditPunch, hasPayrollOverride } = require('../lib/punch-edit-authority');
@@ -769,6 +770,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
              RETURNING *`,
             [employeeId, pair.clock_in, pair.clock_out, reason,pair.clock_in_instant,pair.clock_out_instant],
           );
+          await writePunchAudit(client,result.rows[0].id,req.user.id,null,pair,reason);
           const invalidated=await invalidateApprovals(client,affectedApprovals,req.user.id);
           await client.query('COMMIT');
           await audit(req.user.id, 'add_time_entry_legacy', 'time_entry', result.rows[0].id, {

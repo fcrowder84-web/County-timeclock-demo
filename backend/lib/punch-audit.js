@@ -2,7 +2,8 @@
 const {wallInput,resolveEndpoint}=require('./punch-timestamps');
 function auditEndpoint(entry,kind){
   if(!entry?.[kind])return {wall:null,instant:null};
-  const wall=entry[kind+'_wall']||wallInput(entry[kind]);
+  const wall=entry[kind+'_audit_wall']||entry[kind+'_wall']||wallInput(entry[kind]);
+  if(Object.prototype.hasOwnProperty.call(entry,kind+'_audit_instant'))return {wall,instant:entry[kind+'_audit_instant']};
   try {return {wall,instant:resolveEndpoint(wall,null,kind,entry[kind+'_instant']).instant};}
   catch(err){if(!err.statusCode)throw err;return {wall,instant:null};}
 }

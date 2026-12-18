@@ -3,6 +3,9 @@
 const {invalidateApprovals}=require('../lib/payroll-approval-lock');
 
 const express = require('express');
+const {writePunchAudit}=require('../lib/punch-audit');
+const {writeAudit}=require('../lib/audit-log');
+const {WALL_COLUMNS}=require('../lib/punch-timestamps');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const { canEditPunch, hasPayrollOverride } = require('../lib/punch-edit-authority');
 const { recordPunchMetadata, punchLocationGate } = require('../lib/punch-metadata');
@@ -270,7 +273,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       await lockEmployeeForRecord(client,'time_entries',entryId);
       if(lockedActor)req.user=await lockedActor(client,req.user);
       const entryResult = await client.query(
-        `SELECT * FROM time_entries WHERE id=$1 AND deleted_at IS NULL LIMIT 1 FOR UPDATE`,
+        `SELECT ${WALL_COLUMNS} FROM time_entries WHERE id=$1 AND deleted_at IS NULL LIMIT 1 FOR UPDATE`,
         [entryId],
       );
       if (!entryResult.rows.length) {
@@ -332,7 +335,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
         }
         punchMutation = await client.query(
           `UPDATE time_entries
-              SET clock_out=NULL,status='open'
+              SET clock_out=NULL,clock_out_instant=NULL,status='open'
             WHERE id=$1 AND deleted_at IS NULL AND clock_out IS NOT NULL RETURNING id`,
           [entry.id],
         );
@@ -357,6 +360,11 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
         return res.status(409).json({ error: 'Punch was already voided or could not be voided' });
       }
 
+      if (!managementSequenceEdit) {
+        const next=softDelete?null:{...entry,clock_out:null,clock_out_instant:null};
+        await writePunchAudit(client,entry.id,req.user.id,entry,next,reason);
+      }
+
       const cancelledRequests = await client.query(
         `UPDATE time_change_requests
             SET status='voided',
@@ -374,8 +382,12 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       auditDetails = {
         ...(auditDetails || {}),
         employee_id: entry.employee_id,
-        original_clock_in: entry.clock_in,
-        original_clock_out: entry.clock_out,
+        original_clock_in: entry.clock_in_audit_instant||entry.clock_in_wall,
+        original_clock_out: entry.clock_out_audit_instant||entry.clock_out_wall,
+        original_clock_in_wall:entry.clock_in_audit_wall||entry.clock_in_wall,
+        original_clock_out_wall:entry.clock_out_audit_wall||entry.clock_out_wall,
+        original_clock_in_instant:entry.clock_in_audit_instant,
+        original_clock_out_instant:entry.clock_out_audit_instant,
         original_status: entry.status,
         reason,
         punch_kind: punchKind,
@@ -385,8 +397,8 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
         soft_delete: softDelete,
       };
 
+      await writeAudit(client,req.user.id,'void_time_entry','time_entry',entry.id,auditDetails);
       await client.query('COMMIT');
-      await audit(req.user.id, 'void_time_entry', 'time_entry', entry.id, auditDetails,client);
       return res.json({
         message: managementSequenceEdit
           ? 'Punch voided and the remaining punches were safely re-paired. Original values remain in the audit trail.'

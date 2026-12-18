@@ -48,9 +48,10 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
         cooldown_until: '2026-08-20T17:47:09Z',
       }] };
     }
-    if (text.startsWith('SELECT * FROM time_entries') && text.includes('FOR UPDATE')) return { rows: [{ id: 9, employee_id: 7, clock_in: '2026-08-20T17:44:27Z', clock_out: null, status: 'open' }] };
+    if (text.startsWith('SELECT *,to_char(clock_in') && text.includes('FOR UPDATE')) return { rows: [{ id: 9, employee_id: 7, clock_in: '2026-08-20T17:44:27Z', clock_out: null, status: 'open' }] };
     if (text.includes('FROM pay_period_approvals')) return { rows: [] };
     if (text.startsWith('UPDATE time_entries SET deleted_at=NOW()')) return { rows: [{ id: 9 }] };
+    if (text.startsWith('INSERT INTO time_entry_audit')||text.startsWith('INSERT INTO timeclock_audit_log')) return {rows:[]};
     if (text.startsWith('UPDATE time_change_requests SET status=')) return { rows: [{ id: 44 }] };
     if (text.startsWith('INSERT INTO time_entries(employee_id,clock_in,clock_out,status)')) return { rows: [{ id: 55, employee_id: 8, clock_in: args[1], clock_out: args[2], status: args[2] ? 'closed' : 'open' }] };
     if (text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz')) return { rows: [] };
@@ -86,11 +87,12 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   await handlerFor(router, 'post', '/delete-punch')({ user: { id: 7, permissions: ['void_own_unapproved_punch'] }, body: { time_entry_id: 9, reason: 'Accidental punch' } }, res);
   assert.strictEqual(res.statusCode, 200);
   assert.match(res.body.message, /audit trail/i);
-  assert.strictEqual(audits.length, 1);
-  assert.strictEqual(audits[0][1], 'void_time_entry');
-  assert.strictEqual(audits[0][3], 9);
-  assert.strictEqual(audits[0][4].reason, 'Accidental punch');
-  assert.deepStrictEqual(audits[0][4].cancelled_change_request_ids, [44]);
+  const voidAudit=queries.find(item=>item.text.startsWith('INSERT INTO timeclock_audit_log'));
+  assert.strictEqual(voidAudit.args[1],'void_time_entry');
+  assert.strictEqual(voidAudit.args[3],'9');
+  assert.strictEqual(JSON.parse(voidAudit.args[4]).reason,'Accidental punch');
+  assert.deepStrictEqual(JSON.parse(voidAudit.args[4]).cancelled_change_request_ids,[44]);
+  assert(queries.findIndex(item=>item.text.startsWith('INSERT INTO time_entry_audit'))<queries.findIndex(item=>item.text==='COMMIT'));
   assert(released, 'delete transaction client should be released');
   assert(queries.some((item) => item.text === 'BEGIN'));
   assert(queries.some((item) => item.text === 'COMMIT'));
@@ -105,11 +107,12 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       outQueries.push({ text, args });
       if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [] };
       if(text.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries'))return {rows:[{id:7}]};
-      if (text.startsWith('SELECT * FROM time_entries') && text.includes('FOR UPDATE')) {
+      if (text.startsWith('SELECT *,to_char(clock_in') && text.includes('FOR UPDATE')) {
         return { rows: [{ id: 19, employee_id: 7, clock_in: '2026-09-23T08:44:00-04:00', clock_out: '2026-09-23T11:45:00-04:00', status: 'closed' }] };
       }
       if (text.includes('FROM pay_period_approvals')) return { rows: [] };
       if (text.startsWith('UPDATE time_entries SET clock_out=NULL')) return { rows: [{ id: 19 }] };
+      if (text.startsWith('INSERT INTO time_entry_audit')||text.startsWith('INSERT INTO timeclock_audit_log')) return {rows:[]};
       if (text.startsWith('UPDATE time_change_requests SET status=')) return { rows: [] };
       throw new Error(`unexpected clock-out void query: ${text}`);
     }
@@ -125,8 +128,9 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     assert.match(outRes.body.message, /clock-in remains open/i);
     assert(outQueries.some((item) => item.text.startsWith('UPDATE time_entries SET clock_out=NULL')));
     assert(!outQueries.some((item) => item.text.includes('SET deleted_at=NOW()')));
-    assert.strictEqual(outAudits[0][4].punch_kind, 'out');
-    assert.strictEqual(outAudits[0][4].soft_delete, false);
+    const details=JSON.parse(outQueries.find(item=>item.text.startsWith('INSERT INTO timeclock_audit_log')).args[4]);
+    assert.strictEqual(details.punch_kind,'out');
+    assert.strictEqual(details.soft_delete,false);
   }
 
   res = makeRes();
@@ -367,7 +371,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       const text=compact(sql);
       if(text==='BEGIN'||text==='ROLLBACK')return {rows:[]};
       if(text.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries'))return {rows:[{id:7}]};
-      if(text.startsWith('SELECT * FROM time_entries'))return {rows:[{
+      if(text.startsWith('SELECT *,to_char(clock_in'))return {rows:[{
         id:35,employee_id:7,clock_in:'2026-10-18T08:00:00-04:00',
         clock_out:'2026-10-18T12:00:00-04:00',status:'closed',
       }]};
@@ -396,7 +400,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       const text=compact(sql);queries.push(text);
       if(text==='BEGIN'||text==='ROLLBACK')return {rows:[]};
       if(text.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM time_entries'))return {rows:[{id:7}]};
-      if(text.startsWith('SELECT * FROM time_entries'))return {rows:[{id:35,employee_id:7,clock_in:'2026-10-18T08:00:00-04:00',clock_out:'2026-10-18T12:00:00-04:00',status:'closed'}]};
+      if(text.startsWith('SELECT *,to_char(clock_in'))return {rows:[{id:35,employee_id:7,clock_in:'2026-10-18T08:00:00-04:00',clock_out:'2026-10-18T12:00:00-04:00',status:'closed'}]};
       if(text.includes('FROM pay_period_approvals'))return {rows:[{status:'payroll_finalized',employee_signed_at:null,supervisor_approved_at:'2026-10-19',payroll_finalized_at:'2026-10-20'}]};
       throw new Error('Unexpected finalized-card mutation: '+text);
     },release(){}};

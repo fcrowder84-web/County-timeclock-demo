@@ -79,7 +79,7 @@ function resolveCorrection({entry=null,clockIn=null,clockOut=null,verifiedIn=nul
   if(co&&+co.instant<=+ci.instant)throw punchError('Clock out must be after clock in. Check AM/PM and the date.',400);
   return {clock_in:ci.timestamp,clock_out:co?.timestamp||null,clock_in_instant:ci.instant,clock_out_instant:co?.instant||null};
 }
-const WALL_COLUMNS = "*,to_char(clock_in,'YYYY-MM-DD HH24:MI:SS.MS') AS clock_in_wall,to_char(clock_out,'YYYY-MM-DD HH24:MI:SS.MS') AS clock_out_wall";
+const WALL_COLUMNS = "*,to_char(clock_in,'YYYY-MM-DD HH24:MI:SS.MS') AS clock_in_wall,to_char(clock_out,'YYYY-MM-DD HH24:MI:SS.MS') AS clock_out_wall,to_char(clock_in,'YYYY-MM-DD HH24:MI:SS.US') AS clock_in_audit_wall,to_char(clock_out,'YYYY-MM-DD HH24:MI:SS.US') AS clock_out_audit_wall,recurring_resolved_instant(clock_in,clock_in_instant)::text AS clock_in_audit_instant,recurring_resolved_instant(clock_out,clock_out_instant)::text AS clock_out_audit_instant";
 const REQUEST_COLUMNS = "*,to_char(requested_clock_in,'YYYY-MM-DD HH24:MI:SS.MS') AS requested_clock_in_wall,to_char(requested_clock_out,'YYYY-MM-DD HH24:MI:SS.MS') AS requested_clock_out_wall";
 function requestedEvent(request,kind) {
   const value=request['requested_'+kind+'_wall']||request['requested_'+kind];

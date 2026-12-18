@@ -937,6 +937,29 @@ async function main(){
       assert.equal((await loadExtraHoursSummary(app,1303,past)).summary.days.find(row=>row.work_date==='2026-10-26').gross_worked_hours,8);
     }
 
+    // Self-void and whole-entry void preserve the exact verified occurrence.
+    {
+      await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1306,'Fixture','First void',10),(1307,'Fixture','Second void',10)");
+      const quick=createQuickPunchRouter(shared);
+      const callVoid=async(id,entry,punch_kind)=>{const res=makeRes();await route(quick,'post','/delete-punch')({user:{id,role:'employee',permissions:['void_own_unapproved_punch']},body:{time_entry_id:entry,punch_kind,reason:'Verified void fixture'}},res);return res;};
+      for (const [id,instant] of [[1306,'2026-11-01 05:25:00.123456Z'],[1307,'2026-11-01 06:25:00.123456Z']]) {
+        const {id:entry}=(await owner.query("INSERT INTO time_entries(employee_id,clock_in,clock_out,status,clock_in_instant,clock_out_instant) VALUES($1,'2026-11-01 00:55','2026-11-01 01:25:00.123456','closed','2026-11-01 04:55Z',$2) RETURNING id",[id,instant])).rows[0];
+        for (const table of ['time_entry_audit','timeclock_audit_log']) {
+          await owner.query('REVOKE INSERT ON '+table+' FROM timeclock_app');
+          try {
+            assert((await callVoid(id,entry,'out')).statusCode>=400);
+            assert.equal((await owner.query('SELECT clock_out_instant=$2::timestamptz AS intact FROM time_entries WHERE id=$1',[entry,instant])).rows[0].intact,true);
+            assert.equal((await owner.query('SELECT COUNT(*)::int n FROM time_entry_audit WHERE time_entry_id=$1',[entry])).rows[0].n,0);
+          } finally {await owner.query('GRANT INSERT ON '+table+' TO timeclock_app');}
+        }
+        assert.equal((await callVoid(id,entry,'out')).statusCode,200);
+        const audited=(await owner.query('SELECT old_clock_out_instant=$2::timestamptz AS actual,old_clock_out=$2::timestamptz AT TIME ZONE \'America/New_York\' AS wall,new_clock_out_instant FROM time_entry_audit WHERE time_entry_id=$1',[entry,instant])).rows[0];
+        assert.equal(audited.actual,true);assert.equal(audited.wall,true);assert.equal(audited.new_clock_out_instant,null);
+        assert.equal((await callVoid(id,entry,'entry')).statusCode,200);
+        assert.equal((await owner.query('SELECT COUNT(*)::int n FROM time_entry_audit WHERE time_entry_id=$1',[entry])).rows[0].n,2);
+      }
+    }
+
     // Assignment mutations and mandatory audit records are indivisible.
     {
       const team=createTeamStructureRouter({...shared,canManageTeamStructure:async()=>true});

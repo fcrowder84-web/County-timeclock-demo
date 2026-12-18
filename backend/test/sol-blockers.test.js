@@ -111,6 +111,7 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
         if(q.includes('FROM pay_period_approvals ppa')) return {rows:[finalized]};
         if(q.includes('FROM time_entries')&&q.includes('recurring_resolved_instant(clock_in,clock_in_instant)<COALESCE')) return {rows:[]};
         if(q.startsWith('INSERT INTO time_entries')) return {rows:[{id:90,employee_id:8,clock_in:args[1],clock_out:args[2]}]};
+        if (q.startsWith('INSERT INTO time_entry_audit')) return {rows:[]};
         if (q.startsWith('INSERT INTO timeclock_audit_log')) return { rows: [] };
         if(q.startsWith('UPDATE pay_period_approvals')) return {rows:[{id:41}]};
         throw new Error('unexpected legacy add query: '+q);
