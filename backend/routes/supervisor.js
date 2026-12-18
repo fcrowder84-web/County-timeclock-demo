@@ -381,7 +381,7 @@ function createSupervisorRouter({
           await writePunchAudit(client,updatedEntry.rows[0].id,req.user.id,null,pair,request.employee_reason);
         }
 
-        const invalidated=await invalidateApprovals(client,affectedApprovals);
+        const invalidated=await invalidateApprovals(client,affectedApprovals,req.user.id);
 
         const reviewed = await client.query(
           `UPDATE time_change_requests
@@ -996,23 +996,7 @@ function createSupervisorRouter({
         );
         if (!result.rows.length) throw new Error('Time entry changed while it was being edited');
 
-        const invalidated = await client.query(
-          `UPDATE pay_period_approvals
-              SET supervisor_approved_at=NULL,
-                  supervisor_employee_id=NULL,
-                  supervisor_override_reason=NULL,
-                  payroll_finalized_at=NULL,
-                  payroll_finalized_by=NULL,
-                  status=CASE WHEN employee_signed_at IS NULL THEN 'open' ELSE 'employee_submitted' END
-            WHERE employee_id=$1
-              AND (
-                ($2::timestamp >= pay_period_start AND $2::timestamp < (pay_period_end + INTERVAL '1 day'))
-                OR
-                ($3::timestamp >= pay_period_start AND $3::timestamp < (pay_period_end + INTERVAL '1 day'))
-              )
-            RETURNING id`,
-          [existing.employee_id, existing.clock_in_wall||existing.clock_in, newClockIn],
-        );
+        const invalidated = await invalidateApprovals(client,cards,req.user.id);
         await client.query('COMMIT');
 
         await audit(
@@ -1020,7 +1004,7 @@ function createSupervisorRouter({
           payrollOverride ? 'payroll_edit_time_entry' : 'supervisor_edit_time_entry',
           'time_entry',
           timeEntryId,
-          { reason, invalidated_approval_ids: invalidated.rows.map((row) => row.id), reopened_finalized_card_ids: finalized.map(card => card.id) },
+          { reason, invalidated_approval_ids: invalidated.map((row) => row.id), reopened_finalized_card_ids: finalized.map(card => card.id) },
           client,
         );
         return res.json({ message: 'Time entry updated', entry: result.rows[0] });

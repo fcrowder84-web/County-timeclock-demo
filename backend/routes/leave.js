@@ -1,5 +1,7 @@
 'use strict';
 
+const {invalidateApprovals,assertNoPendingPunchCorrections}=require('../lib/payroll-approval-lock');
+
 const express = require('express');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const {assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
@@ -166,20 +168,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       }
     }
 
-    const ids=approvals.rows.map(row=>row.id);
-    if(ids.length){
-      await client.query(
-        `UPDATE pay_period_approvals
-            SET supervisor_approved_at=NULL,
-                supervisor_employee_id=NULL,
-                payroll_finalized_at=NULL,
-                payroll_finalized_by=NULL,
-                status=CASE WHEN employee_signed_at IS NULL THEN 'open' ELSE 'employee_submitted' END
-          WHERE id=ANY($1::int[])`,
-        [ids],
-      );
-    }
-    return ids;
+    return (await invalidateApprovals(client,approvals.rows,user.id)).map(row=>row.id);
   }
 
   router.get('/leave/types', requireUser, (_req, res) => res.json({ leave_types: LEAVE_TYPES }));
@@ -834,6 +823,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         return res.status(400).json({ error: 'Clock out the employee before completing the timecard' });
       }
 
+      await assertNoPendingPunchCorrections(client,employeeId,period);
       await assertRecurringReadyForSignoff(recurringReviewCheck,client,employeeId,period);
       const result = await client.query(
         `INSERT INTO pay_period_approvals(

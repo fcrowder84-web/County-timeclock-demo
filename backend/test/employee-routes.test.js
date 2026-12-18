@@ -65,6 +65,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       if(text.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE'))return {rows:[{id:7}]};
       if(text.startsWith('SELECT id FROM time_entries'))return {rows:[]};
       if(text.includes('FROM pay_period_approvals'))return {rows:[]};
+      if(text.startsWith('SELECT tcr.id FROM time_change_requests'))return {rows:[]};
       if(text.startsWith('INSERT INTO pay_period_approvals'))return {rows:[{id:1}]};
       throw new Error('unexpected signing SQL: '+text);
     },release(){},
@@ -194,7 +195,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   assert(singleQueries.some((sql) => sql.startsWith('INSERT INTO time_change_requests')));
   assert(singleAudit.some((call) => call[1] === 'request_single_punch'));
 
-  async function makeSubmitRouter({ openRows = [], approvalRows = [] }) {
+  async function makeSubmitRouter({ openRows = [], approvalRows = [], pendingRows = [] }) {
     const txQueries = [];
     const client = {
       async query(sql) {
@@ -204,6 +205,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
         if (text.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE')) return { rows: [{id:7}] };
         if (text.startsWith('SELECT id FROM time_entries')) return { rows: openRows };
         if (text.startsWith('SELECT * FROM pay_period_approvals')) return { rows: approvalRows };
+        if (text.startsWith('SELECT tcr.id FROM time_change_requests')) return {rows:pendingRows};
         if (text.startsWith('UPDATE pay_period_approvals')) return { rows: [] };
         if (text.startsWith('INSERT INTO pay_period_approvals')) return { rows: [] };
         throw new Error(`unexpected submit query: ${text}`);
@@ -245,6 +247,13 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   );
   assert.strictEqual(res.statusCode, 400);
   assert.strictEqual(res.body.error, 'Clock out before submitting your timecard');
+
+  const pending = await makeSubmitRouter({pendingRows:[{id:37}]});
+  res=makeRes();
+  await handlerFor(pending.submitRouter,'post','/submit-timecard')({user:{id:7},body:{}},res);
+  assert.strictEqual(res.statusCode,409);
+  assert.match(res.body.error,/pending punch corrections/i);
+  assert(!pending.txQueries.some(sql=>sql.startsWith('INSERT INTO pay_period_approvals')||sql.startsWith('UPDATE pay_period_approvals')));
 
   // A signed employee may unlock only before a supervisor or payroll approves.
   async function unlockWithApproval(approval) {

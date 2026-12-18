@@ -894,7 +894,31 @@ async function main(){
     assert.equal((await owner.query('SELECT count(*)::int n FROM time_entry_audit a JOIN time_entries e ON e.id=a.time_entry_id WHERE e.employee_id=28')).rows[0].n,0);
     const gap=await callCorrection(testEmployee,'/supervisor/add-time-entry',manager,{employee_id:28,clock_in:'2026-03-08 02:15',clock_out:'2026-03-08 04:00',reason:'Nonexistent time'});
     assert.equal(gap.statusCode,409,JSON.stringify(gap.body));
+    // Signoff must fail while a correction is pending, and any permitted edit
+    // of signed hours must invalidate the signature with a durable prior record.
+    await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1301,'Fixture','Signature',10); INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(1301,'2026-10-19',NULL,'fixture'); INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(1301,'2026-10-26 08:00','2026-10-26 12:00','closed')");
+    const signatureUser={id:1301,role:'employee',permissions:['submit_timecard','request_punch_correction']};
+    const signatureRequest=await callCorrection(testEmployee,'/employee/request-time-change',signatureUser,{requested_punch:'2026-10-26 11:00',employee_reason:'Fixture pending correction'});
+    assert.equal(signatureRequest.statusCode,200);
+    const blockedSign=await callCorrection(testEmployee,'/submit-timecard',signatureUser,{});
+    assert.equal(blockedSign.statusCode,409,JSON.stringify(blockedSign.body));
+    // Model an already signed legacy card with a pending request.
+    const prior=(await owner.query("INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status,employee_signed_at) VALUES(1301,'2026-10-19','2026-11-01','employee_submitted',now()) RETURNING id,employee_signed_at")).rows[0];
+    await owner.query('REVOKE INSERT ON timeclock_audit_log FROM timeclock_app');
+    try {
+      const failed=await callCorrection(testEmployee,'/supervisor/approve-single-punch',manager,{request_id:signatureRequest.body.request_id});
+      assert(failed.statusCode>=400);
+      assert.equal((await owner.query('SELECT employee_signed_at FROM pay_period_approvals WHERE id=$1',[prior.id])).rows[0].employee_signed_at.toISOString(),prior.employee_signed_at.toISOString());
+      assert.equal((await owner.query('SELECT status FROM time_change_requests WHERE id=$1',[signatureRequest.body.request_id])).rows[0].status,'pending');
+    } finally {await owner.query('GRANT INSERT ON timeclock_audit_log TO timeclock_app');}
+    const signedEdit=await callCorrection(testEmployee,'/supervisor/approve-single-punch',manager,{request_id:signatureRequest.body.request_id});
+    assert.equal(signedEdit.statusCode,200,JSON.stringify(signedEdit.body));
+    const afterSign=(await owner.query("SELECT status,employee_signed_at FROM pay_period_approvals WHERE id=$1",[prior.id])).rows[0];
+    assert.equal(afterSign.status,'open');assert.equal(afterSign.employee_signed_at,null);
+    const priorAudit=(await owner.query("SELECT details FROM timeclock_audit_log WHERE action='invalidate_timecard_approval' AND target_id=$1",[String(prior.id)])).rows[0];
+    assert.equal(priorAudit.details.previous_approval.employee_signed_at,prior.employee_signed_at.toISOString());
     }
+
     // Assignment mutations and mandatory audit records are indivisible.
     {
       const team=createTeamStructureRouter({...shared,canManageTeamStructure:async()=>true});

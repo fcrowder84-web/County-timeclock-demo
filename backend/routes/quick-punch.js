@@ -1,5 +1,7 @@
 'use strict';
 
+const {invalidateApprovals}=require('../lib/payroll-approval-lock');
+
 const express = require('express');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const { canEditPunch, hasPayrollOverride } = require('../lib/punch-edit-authority');
@@ -283,7 +285,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
       }
 
       const approvalResult = await client.query(
-        `SELECT id,status,employee_signed_at,supervisor_approved_at,payroll_finalized_at
+        `SELECT *
            FROM pay_period_approvals
           WHERE employee_id=$1
             AND $2::timestamp>=pay_period_start
@@ -367,15 +369,7 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
         [entry.id, `Punch voided: ${reason}`, req.user.id],
       );
 
-      if (approval) {
-        await client.query(
-          `UPDATE pay_period_approvals
-              SET employee_signed_at=NULL,supervisor_approved_at=NULL,supervisor_employee_id=NULL,
-                  payroll_finalized_at=NULL,payroll_finalized_by=NULL,status='open'
-            WHERE id=$1`,
-          [approval.id],
-        );
-      }
+      if (approval) await invalidateApprovals(client,[approval],req.user.id);
 
       auditDetails = {
         ...(auditDetails || {}),

@@ -116,7 +116,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
           );
           await writePunchAudit(client,inserted.rows[0].id,req.user.id,null,{clock_in:firstAt,clock_out:secondAt,clock_in_instant:pair[0].instant,clock_out_instant:pair[1].instant},`${request.employee_reason || ''}${companion.employee_reason ? ` | ${companion.employee_reason}` : ''}`);
 
-          const invalidated=await invalidateApprovals(client,affectedApprovals);
+          const invalidated=await invalidateApprovals(client,affectedApprovals,req.user.id);
 
           const reviewed = await client.query(
             `UPDATE time_change_requests
@@ -163,7 +163,7 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
         ignoreRequestId: requestId,
       });
 
-      const invalidated=await invalidateApprovals(client,affectedApprovals);
+      const invalidated=await invalidateApprovals(client,affectedApprovals,req.user.id);
 
       const reviewed = await client.query(
         `UPDATE time_change_requests

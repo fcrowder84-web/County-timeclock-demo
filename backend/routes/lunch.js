@@ -1,5 +1,7 @@
 'use strict';
 
+const {invalidateApprovals}=require('../lib/payroll-approval-lock');
+
 const express = require('express');
 const {lockEmployeeMutation}=require('../lib/employee-mutation-lock');
 
@@ -31,7 +33,7 @@ async function effectiveLunchSetting(db, employeeId, workDate) {
 
 async function approvalAffectedByDate(client, employeeId, workDate) {
   const result = await client.query(
-    `SELECT id,status,employee_signed_at,supervisor_approved_at,payroll_finalized_at
+    `SELECT *
        FROM pay_period_approvals
       WHERE employee_id=$1
         AND $2::date BETWEEN pay_period_start AND pay_period_end
@@ -51,8 +53,7 @@ async function approvalsAffectedByRange(client, employeeId, effectiveDate) {
   );
   const nextEffectiveDate = nextSetting.rows[0]?.effective_date_iso || null;
   const approvals = await client.query(
-    `SELECT id,status,pay_period_start,pay_period_end,
-            employee_signed_at,supervisor_approved_at,payroll_finalized_at
+    `SELECT *
        FROM pay_period_approvals
       WHERE employee_id=$1
         AND pay_period_end >= $2::date
@@ -68,18 +69,9 @@ function finalized(approval) {
   return Boolean(approval?.payroll_finalized_at || approval?.status === 'payroll_finalized');
 }
 
-async function reopenSignedApproval(client, approval) {
-  if (!approval?.employee_signed_at) return false;
-  await client.query(
-    `UPDATE pay_period_approvals
-        SET supervisor_approved_at=NULL,
-            supervisor_employee_id=NULL,
-            payroll_finalized_at=NULL,
-            payroll_finalized_by=NULL,
-            status='employee_submitted'
-      WHERE id=$1`,
-    [approval.id],
-  );
+async function reopenSignedApproval(client, approval, actorEmployeeId) {
+  if (!approval || !(approval.employee_signed_at || approval.supervisor_approved_at || approval.supervisor_override_reason)) return false;
+  await invalidateApprovals(client,[approval],actorEmployeeId);
   return true;
 }
 
@@ -146,16 +138,8 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
           [currentEnabled, currentMinutes, employeeId],
         );
 
-        const approvalsToReopen = affected.approvals.filter(item => item.employee_signed_at);
-        if (approvalsToReopen.length) {
-          await client.query(
-            `UPDATE pay_period_approvals
-                SET supervisor_approved_at=NULL,supervisor_employee_id=NULL,
-                    payroll_finalized_at=NULL,payroll_finalized_by=NULL,status='employee_submitted'
-              WHERE id = ANY($1::int[])`,
-            [approvalsToReopen.map(item => item.id)],
-          );
-        }
+        const approvalsToReopen = affected.approvals.filter(item => item.employee_signed_at || item.supervisor_approved_at || item.supervisor_override_reason);
+        await invalidateApprovals(client,approvalsToReopen,req.user.id);
         await client.query('COMMIT');
 
         await audit(req.user.id, 'update_forced_lunch_settings', 'employee', employeeId, {
@@ -343,7 +327,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
                            waived_by_employee_id=EXCLUDED.waived_by_employee_id,created_at=NOW()`,
             [request.employee_id, request.work_date, request.reason, request.id, req.user.id],
           );
-          reopened = await reopenSignedApproval(client, approval);
+          reopened = await reopenSignedApproval(client, approval, req.user.id);
         }
 
         await client.query(
@@ -411,7 +395,7 @@ function createLunchRouter({ requireUser, requireAnyPermission, pool, audit, can
                          waived_by_employee_id=EXCLUDED.waived_by_employee_id,created_at=NOW()`,
           [employeeId, workDate, reason, req.user.id],
         );
-        const reopened = await reopenSignedApproval(client, approval);
+        const reopened = await reopenSignedApproval(client, approval, req.user.id);
         await client.query('COMMIT');
 
         await audit(req.user.id, 'remove_forced_lunch', 'employee', employeeId, {

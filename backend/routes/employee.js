@@ -13,6 +13,7 @@ const { createApproveSinglePunchHandler } = require('../lib/approve-single-punch
 const { userHasPermission } = require('../lib/permissions');
 const {
   requireReopenForFinalized,
+  assertNoPendingPunchCorrections,
   invalidateApprovals,
 } = require('../lib/payroll-approval-lock');
 
@@ -50,6 +51,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       await client.query('BEGIN');
       // Serialize signing with a normal clock-in for the same employee.
       await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [req.user.id]);
+      if(lockedActor){req.user=await lockedActor(client,req.user);if(!userHasPermission(req.user,'submit_timecard'))throw Object.assign(new Error('Submit permission removed'),{statusCode:403});}
 
       const openPunches = await client.query(
         `SELECT id
@@ -91,6 +93,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         });
       }
 
+      await assertNoPendingPunchCorrections(client,req.user.id,period);
       await assertRecurringReadyForSignoff(recurringReviewCheck,client,req.user.id,period);
       if (existing) {
         await client.query(
@@ -700,7 +703,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         if(payrollOverride&&approval?.payroll_finalized_at&&!userHasPermission(req.user,'reopen_timecard')){await client.query('ROLLBACK');return res.status(403).json({error:'Reopen permission is required for a finalized timecard.'});}
         if(!payrollOverride){const unlocked=!approval?.supervisor_approved_at&&!approval?.payroll_finalized_at&&(!approval||['open','returned_to_employee','employee_submitted'].includes(approval.status));if(!unlocked){await client.query('ROLLBACK');return res.status(409).json({error:'This timecard is locked for supervisor editing. Return it to the correct stage before changing punches.'});}}
         const affected=await requireReopenForFinalized({db:client,user:req.user,employeeId,timestamps:[workDate+' 12:00:00'],canAccessEmployee});
-        const result=await replaceDayPunchSequence({client,employeeId,workDate,punches:normalized,actorEmployeeId:req.user.id,reason});const invalidated=await invalidateApprovals(client,affected);await client.query('COMMIT');
+        const result=await replaceDayPunchSequence({client,employeeId,workDate,punches:normalized,actorEmployeeId:req.user.id,reason});const invalidated=await invalidateApprovals(client,affected,req.user.id);await client.query('COMMIT');
         await audit(req.user.id,'replace_day_punches','employee',employeeId,{work_date:workDate,punches:normalized,reason,invalidated_approval_ids:invalidated.map(r=>r.id)},client);return res.json({message:'Day punches updated',entries:result.entries});
       }catch(err){await client.query('ROLLBACK').catch(()=>{});if(err.statusCode)return res.status(err.statusCode).json({error:err.message});if(err.code==='23P01')return res.status(409).json({error:'The final punch sequence overlaps another time entry.'});if(err.code==='23505')return res.status(409).json({error:'The final punch sequence conflicts with another open punch for this employee.'});console.error(err);return res.status(500).json({error:'Unable to update day punches'});}finally{client.release();}
     });
@@ -766,7 +769,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
              RETURNING *`,
             [employeeId, pair.clock_in, pair.clock_out, reason,pair.clock_in_instant,pair.clock_out_instant],
           );
-          const invalidated=await invalidateApprovals(client,affectedApprovals);
+          const invalidated=await invalidateApprovals(client,affectedApprovals,req.user.id);
           await client.query('COMMIT');
           await audit(req.user.id, 'add_time_entry_legacy', 'time_entry', result.rows[0].id, {
             employee_id: employeeId,
@@ -784,7 +787,7 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
           actorEmployeeId: req.user.id,
           reason,
         });
-        const invalidated=await invalidateApprovals(client,affectedApprovals);
+        const invalidated=await invalidateApprovals(client,affectedApprovals,req.user.id);
         await client.query('COMMIT');
         await audit(req.user.id, 'add_single_punch', 'employee', employeeId, {
           punch_at: punchAt,
