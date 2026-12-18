@@ -3,6 +3,7 @@
 const {invalidateApprovals,assertNoPendingPunchCorrections}=require('../lib/payroll-approval-lock');
 
 const express = require('express');
+const {summarizeTimecard}=require('../lib/timecard-summary');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const {assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 const {
@@ -68,6 +69,32 @@ function datesBetween(start, end, weekdaysOnly = false) {
     throw error;
   }
   return result;
+}
+
+// Leave warnings have historically used gross work, before forced lunch.
+// Use the same per-punch rounding as payroll and keep that policy intact.
+async function loadDailyPaidHours(db, employeeId, date, excludeLeaveId=null) {
+  const {rows:[row]}=await db.query(
+    `SELECT now() AS as_of,
+       COALESCE(jsonb_agg(jsonb_build_object(
+         'entry_date_iso',to_char(clock_in,'YYYY-MM-DD'),
+         'clock_in',recurring_resolved_instant(clock_in,clock_in_instant),
+         'clock_out',recurring_resolved_instant(clock_out,clock_out_instant),
+         'dst_unresolved',recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
+           (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL)
+       )),'[]'::jsonb) AS entries,
+       COALESCE((SELECT SUM(quarter_hours) FROM leave_entries
+         WHERE employee_id=$1 AND leave_date=$2::date AND status IN ('pending','approved')
+           AND ($3::int IS NULL OR id<>$3)),0)::int AS leave_quarters
+      FROM time_entries WHERE employee_id=$1 AND deleted_at IS NULL
+        AND clock_in >= $2::date AND clock_in < ($2::date + INTERVAL '1 day')`,
+    [employeeId,date,excludeLeaveId],
+  );
+  if (row.entries.some(entry=>entry.dst_unresolved)) {
+    throw Object.assign(new Error('Verify ambiguous punch timestamps before changing paid leave'),{statusCode:409});
+  }
+  const summary=summarizeTimecard({payPeriodStart:date,entries:row.entries,asOf:row.as_of});
+  return {workedQuarterHours:Math.round((summary.days[0]?.gross_worked_hours||0)*4),existingLeaveQuarterHours:Number(row.leave_quarters)};
 }
 
 function assessDailyPaidHours({
@@ -295,37 +322,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
 
       const dailyChecks = [];
       for (const date of dates) {
-        const totals = await client.query(
-          `SELECT
-             COALESCE(
-               FLOOR(SUM(EXTRACT(EPOCH FROM (COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),CASE WHEN clock_out IS NULL AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - recurring_resolved_instant(clock_in,clock_in_instant))) / 900))
-               + CASE
-                   WHEN MOD(ROUND(SUM(EXTRACT(EPOCH FROM (COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),CASE WHEN clock_out IS NULL AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - recurring_resolved_instant(clock_in,clock_in_instant))) / 60))::int, 15) > 5
-                   THEN 1 ELSE 0
-                 END,
-               0
-             )::int AS worked_quarters,
-             COALESCE(BOOL_OR(recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
-               (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL)),false) AS dst_unresolved,
-             COALESCE((
-               SELECT SUM(quarter_hours)
-                 FROM leave_entries
-                WHERE employee_id=$1
-                  AND leave_date=$2::date
-                  AND status IN ('pending','approved')
-             ),0)::int AS leave_quarters
-             FROM time_entries
-            WHERE employee_id=$1
-              AND deleted_at IS NULL
-              AND clock_in >= $2::date
-              AND clock_in < ($2::date + INTERVAL '1 day')`,
-          [employeeId, date],
-        );
-
-        if(totals.rows[0]?.dst_unresolved)throw Object.assign(new Error('Verify ambiguous punch timestamps before adding paid leave'),{statusCode:409});
         const check = assessDailyPaidHours({
-          workedQuarterHours: Number(totals.rows[0].worked_quarters || 0),
-          existingLeaveQuarterHours: Number(totals.rows[0].leave_quarters || 0),
+          ...await loadDailyPaidHours(client,employeeId,date),
           proposedQuarterHours: quarterHours,
         });
         if (check.exceeds_standard_day) dailyChecks.push({ date, ...check });
@@ -501,38 +499,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
         ? entry.leave_date.toISOString().slice(0,10)
         : String(entry.leave_date).slice(0,10);
 
-      const totals=await client.query(
-        `SELECT
-           COALESCE(
-             FLOOR(SUM(EXTRACT(EPOCH FROM (COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),CASE WHEN clock_out IS NULL AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - recurring_resolved_instant(clock_in,clock_in_instant))) / 900))
-             + CASE
-                 WHEN MOD(ROUND(SUM(EXTRACT(EPOCH FROM (COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),CASE WHEN clock_out IS NULL AND clock_in::date=(NOW() AT TIME ZONE 'America/New_York')::date THEN NOW() END) - recurring_resolved_instant(clock_in,clock_in_instant))) / 60))::int,15)>5
-                 THEN 1 ELSE 0
-               END,
-             0
-           )::int AS worked_quarters,
-             COALESCE(BOOL_OR(recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
-               (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL)),false) AS dst_unresolved,
-           COALESCE((
-             SELECT SUM(quarter_hours)
-               FROM leave_entries
-              WHERE employee_id=$1
-                AND leave_date=$2::date
-                AND id<>$3
-                AND status IN ('pending','approved')
-           ),0)::int AS leave_quarters
-         FROM time_entries
-        WHERE employee_id=$1
-          AND deleted_at IS NULL
-          AND clock_in >= $2::date
-          AND clock_in < ($2::date + INTERVAL '1 day')`,
-        [entry.employee_id,date,entry.id],
-      );
-
-      if(totals.rows[0]?.dst_unresolved)throw Object.assign(new Error('Verify ambiguous punch timestamps before changing paid leave'),{statusCode:409});
       const check=assessDailyPaidHours({
-        workedQuarterHours:Number(totals.rows[0]?.worked_quarters||0),
-        existingLeaveQuarterHours:Number(totals.rows[0]?.leave_quarters||0),
+        ...await loadDailyPaidHours(client,entry.employee_id,date,entry.id),
         proposedQuarterHours:quarterHours,
       });
       if(check.exceeds_standard_day&&!supervisorReviewedHours&&!overrideConfirmed){

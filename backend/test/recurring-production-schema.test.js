@@ -919,6 +919,24 @@ async function main(){
     assert.equal(priorAudit.details.previous_approval.employee_signed_at,prior.employee_signed_at.toISOString());
     }
 
+    // Both leave mutation paths use the exact same gross worked time as payroll.
+    {
+      await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1303,'Fixture','Rounding',10); INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(1303,'2026-10-19',NULL,'fixture'); INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(1303,'2026-10-26 08:00','2026-10-26 15:59:50','closed')");
+      const leave=createLeaveRouter(shared);
+      const staff={id:1,role:'admin',app_admin_scope:'all',permissions:['app_admin']};
+      const request=makeRes();
+      await route(leave,'post','/leave')({user:staff,body:{employee_id:1303,leave_type:'sick',start_date:'2026-10-26',end_date:'2026-10-26',hours:0.25}},request);
+      assert.equal(request.statusCode,409,JSON.stringify(request.body));
+      assert.equal(request.body.daily_checks[0].worked_hours,8);
+      assert.equal(request.body.daily_checks[0].total_hours,8.25);
+      const id=(await owner.query("INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id) VALUES(1303,'2026-10-26','sick',1,'approved',1) RETURNING id")).rows[0].id;
+      const edit=makeRes();
+      await route(leave,'patch','/leave/:id')({user:staff,params:{id},body:{leave_type:'sick',leave_date:'2026-10-26',hours:0.25,reason:'Rounding fixture'}},edit);
+      assert.equal(edit.statusCode,409,JSON.stringify(edit.body));
+      assert.equal(edit.body.daily_checks[0].worked_hours,8);
+      assert.equal((await loadExtraHoursSummary(app,1303,past)).summary.days.find(row=>row.work_date==='2026-10-26').gross_worked_hours,8);
+    }
+
     // Assignment mutations and mandatory audit records are indivisible.
     {
       const team=createTeamStructureRouter({...shared,canManageTeamStructure:async()=>true});

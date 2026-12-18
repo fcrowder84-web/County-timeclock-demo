@@ -65,7 +65,7 @@ async function submitHoliday({employeeId=7,type='holiday',start='2026-11-26',end
         return {rows:found?[{leave_date:found.date}]:[]};
       }
       if(q.includes('FROM pay_period_approvals ppa'))return {rows:[]};
-      if(q.includes('AS worked_quarters'))return {rows:[{worked_quarters:0,leave_quarters:0}]};
+      if(q.includes('AS leave_quarters'))return {rows:[{entries:[],leave_quarters:0,as_of:new Date()}]};
       if(q.startsWith('INSERT INTO leave_entries')){
         if(args[1]===conflictOnInsertDate){
           const error=new Error('duplicate key');error.code='23505';

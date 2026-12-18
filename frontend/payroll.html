@@ -794,7 +794,7 @@
 
         function roundDailyMinutes(minutes) {
             const completedQuarters = Math.floor(minutes / 15) * 15;
-            return completedQuarters + (minutes % 15 > 5 ? 15 : 0);
+            return completedQuarters + (minutes % 15 >= 8 ? 15 : 0);
         }
 
         async function viewPayrollTimecard(employeeId) {
