@@ -1,6 +1,9 @@
 'use strict';
 
 const assert = require('assert');
+const proxySecret='disposable-proxy-secret-for-quick-punch-tests';
+process.env.TIMECLOCK_PROXY_SECRET=proxySecret;
+const trustedHeaders={'x-timeclock-proxy-secret':proxySecret,'x-real-ip':'64.139.245.9','x-timeclock-proxy-peer':'192.0.2.10'};
 const { createQuickPunchRouter } = require('../routes/quick-punch');
 
 function noop(req, res, next) { if (next) next(); }
@@ -132,7 +135,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   assert.strictEqual(res.body.error, 'You are already clocked in');
 
   res = makeRes();
-  await handlerFor(router, 'post', '/clock-out')({ user: { id: 7, first_name: 'Pat' }, headers: { 'cf-connecting-ip': '64.139.245.9' }, body: { location_status: 'denied' } }, res);
+  await handlerFor(router, 'post', '/clock-out')({ user: { id: 7, first_name: 'Pat' }, headers: trustedHeaders, body: { location_status: 'denied' } }, res);
   assert.strictEqual(res.statusCode, 400);
   assert.strictEqual(res.body.error, 'You are not currently clocked in');
   const clockOutSql = queries.find((item) => item.text.startsWith('UPDATE time_entries SET clock_out=$3::timestamptz'))?.text || '';
@@ -318,7 +321,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   };
   const raceRouter = createQuickPunchRouter({ requireUser: noop, requireAnyPermission: allow, pool: racePool, audit: async () => {} });
   res = makeRes();
-  await handlerFor(raceRouter, 'post', '/clock-in')({ user: { id: 7, first_name: 'Pat' }, headers: { 'cf-connecting-ip': '64.139.245.9' }, body: { location_status: 'denied' } }, res);
+  await handlerFor(raceRouter, 'post', '/clock-in')({ user: { id: 7, first_name: 'Pat' }, headers: trustedHeaders, body: { location_status: 'denied' } }, res);
   assert.strictEqual(res.statusCode, 400);
   assert.strictEqual(res.body.error, 'You are already clocked in');
 
@@ -349,7 +352,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       pool:signingPool,audit:async()=>{}});
     res=makeRes();
     await handlerFor(signingRouter,'post','/clock-in')({
-      user:{id:7,first_name:'Pat'},headers:{'cf-connecting-ip':'64.139.245.9'},
+      user:{id:7,first_name:'Pat'},headers:trustedHeaders,
       body:{location_status:'denied'},
     },res);
     assert.strictEqual(res.statusCode,409);
