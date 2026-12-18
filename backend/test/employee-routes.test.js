@@ -67,6 +67,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       if(text.includes('FROM pay_period_approvals'))return {rows:[]};
       if(text.startsWith('SELECT tcr.id FROM time_change_requests'))return {rows:[]};
       if(text.startsWith('INSERT INTO pay_period_approvals'))return {rows:[{id:1}]};
+      if(text.startsWith('INSERT INTO timeclock_audit_log'))return {rows:[]};
       throw new Error('unexpected signing SQL: '+text);
     },release(){},
   };
@@ -208,6 +209,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
         if (text.startsWith('SELECT tcr.id FROM time_change_requests')) return {rows:pendingRows};
         if (text.startsWith('UPDATE pay_period_approvals')) return { rows: [] };
         if (text.startsWith('INSERT INTO pay_period_approvals')) return { rows: [] };
+        if (text.startsWith('INSERT INTO timeclock_audit_log')) return { rows: [] };
         throw new Error(`unexpected submit query: ${text}`);
       },
       release() {},
@@ -260,13 +262,17 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
     const queries = [];
     const auditEvents = [];
     const client = {
-      async query(sql) {
+      async query(sql,args) {
         const q = compact(sql);
         queries.push(q);
         if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(q)) return {rows:[]};
         if (q.startsWith('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE')) return {rows:[{id:7}]};
         if (q.includes('FROM pay_period_approvals')) return {rows:approval ? [approval] : []};
         if (q.startsWith('UPDATE pay_period_approvals')) return {rows:[]};
+        if (q.startsWith('INSERT INTO timeclock_audit_log')) {
+          auditEvents.push(args);
+          return {rows:[]};
+        }
         throw new Error('Unexpected unlock query: '+q);
       },
       release() {},
@@ -288,6 +294,9 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
   assert(unlocked.queries.some(q=>q.includes("SET status='returned_to_employee',employee_signed_at=NULL")));
   assert(unlocked.queries.includes('COMMIT'));
   assert(unlocked.auditEvents.some(event=>event[1]==='employee_unlock_timecard'));
+  assert.equal(JSON.parse(unlocked.auditEvents.find(event=>event[1]==='employee_unlock_timecard')[4]).previous_approval.employee_signed_at,
+    '2026-08-12T18:00:00Z');
+  assert(unlocked.queries.findIndex(q=>q.startsWith('INSERT INTO timeclock_audit_log'))<unlocked.queries.indexOf('COMMIT'));
   for (const approval of [
     null,
     {id:4,status:'open',employee_signed_at:null},

@@ -2,6 +2,7 @@
 
 const express = require('express');
 const {writePunchAudit}=require('../lib/punch-audit');
+const {writeAudit}=require('../lib/audit-log');
 const {lockEmployeeMutation}=require('../lib/employee-mutation-lock');
 const {visibleRecurringConflictDays,assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 const { canEditPunch, hasPayrollOverride } = require('../lib/punch-edit-authority');
@@ -118,8 +119,8 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
         );
       }
 
+      await writeAudit(client,req.user.id,'submit_timecard','employee',req.user.id,{...period,previous_approval:existing});
       await client.query('COMMIT');
-      await audit(req.user.id, 'submit_timecard', 'employee', req.user.id, period,client);
       return res.json({ message: 'Timecard submitted successfully' });
     } catch (err) {
       if(client)await client.query('ROLLBACK').catch(() => {});
@@ -139,8 +140,9 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
       client = await pool.connect();
       await client.query('BEGIN');
       await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE', [req.user.id]);
+      if(lockedActor){req.user=await lockedActor(client,req.user);if(!userHasPermission(req.user,'submit_timecard'))throw Object.assign(new Error('Submit permission removed'),{statusCode:403});}
       const existingResult = await client.query(
-        `SELECT id,status,employee_signed_at,supervisor_approved_at,payroll_finalized_at
+        `SELECT *
            FROM pay_period_approvals
           WHERE employee_id=$1 AND pay_period_start=$2::date AND pay_period_end=$3::date
           ORDER BY id DESC LIMIT 1 FOR UPDATE`,
@@ -158,14 +160,12 @@ function createEmployeeRouter({ requireUser, requireAnyPermission, pool, audit, 
           WHERE id=$1`,
         [approval.id],
       );
+      await writeAudit(client,req.user.id,'employee_unlock_timecard','employee',req.user.id,{...period,previous_approval:approval});
       await client.query('COMMIT');
-      await audit(req.user.id, 'employee_unlock_timecard', 'employee', req.user.id, {
-        pay_period_start: period.pay_period_start,
-        pay_period_end: period.pay_period_end,
-      },client);
       return res.json({ message: 'Timecard unlocked; please sign again when finished.' });
     } catch (err) {
       if (client) await client.query('ROLLBACK').catch(() => {});
+      if(err.statusCode)return res.status(err.statusCode).json({error:err.message});
       console.error(err);
       return res.status(500).json({ error: 'Unlock timecard error' });
     } finally {

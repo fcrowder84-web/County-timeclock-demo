@@ -1005,6 +1005,68 @@ async function main(){
       assert.equal((await owner.query("SELECT count(*)::int n FROM time_change_requests WHERE id=ANY($1::int[]) AND status='pending'",[[legacyId,duplicate]])).rows[0].n,2);
     }
 
+    // Explicit signoff history is durable, including an authorized staff return.
+    {
+      const id=1310;
+      await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES($1,'Fixture','Signoff audit',10)",[id]);
+      const employee=createEmployeeRouter(shared),leave=createLeaveRouter(shared),supervisor=createSupervisorRouter(shared);
+      const employeeUser={id,role:'employee',permissions:['submit_timecard']};
+      const staff={id:1,role:'admin',app_admin_scope:'all',permissions:['app_admin']};
+      const call=async(router,path,user,body={})=>{
+        const res=makeRes();await route(router,'post',path)({user,body},res);return res;
+      };
+      const current=async()=>(await owner.query('SELECT * FROM pay_period_approvals WHERE employee_id=$1',[id])).rows[0];
+      const assertAudit=async(action,prior)=>{
+        const event=(await owner.query('SELECT details FROM timeclock_audit_log WHERE action=$1 AND target_id=$2 ORDER BY id DESC LIMIT 1',[action,String(id)])).rows[0];
+        assert.equal(event.details.previous_approval.employee_signed_at,prior.employee_signed_at.toISOString());
+        assert.equal(event.details.previous_approval.supervisor_override_reason,prior.supervisor_override_reason);
+      };
+
+      const submit=()=>call(employee,'/submit-timecard',employeeUser);
+      const unlock=()=>call(employee,'/employee/unlock-timecard',employeeUser);
+      const onBehalf=()=>call(leave,'/leave/submit-timecard-on-behalf',staff,{employee_id:id,reason:'Fixture'});
+      const returnCard=()=>call(supervisor,'/supervisor/return-timecard',staff,{employee_id:id,target_stage:'employee',supervisor_note:'Fixture'});
+      const rejectWithoutAudit=async(action)=>{
+        const before=await current();
+        await owner.query('REVOKE INSERT ON timeclock_audit_log FROM timeclock_app');
+        try{
+          const response=await action();
+          assert.equal(response.statusCode,500,JSON.stringify(response.body));
+          assert.deepEqual(await current(),before);
+        }finally{await owner.query('GRANT INSERT ON timeclock_audit_log TO timeclock_app');}
+      };
+      await rejectWithoutAudit(submit);
+      const signed=await submit();
+      assert.equal(signed.statusCode,200,JSON.stringify(signed.body));
+      const signature=await current();
+      await rejectWithoutAudit(unlock);
+      const unlocked=await unlock();
+      assert.equal(unlocked.statusCode,200,JSON.stringify(unlocked.body));
+      assert.equal((await current()).employee_signed_at,null);
+      await assertAudit('employee_unlock_timecard',signature);
+
+      await owner.query("UPDATE pay_period_approvals SET status='supervisor_approved',employee_signed_at=now(),supervisor_approved_at=now(),supervisor_employee_id=1,supervisor_override_reason='Fixture prior override' WHERE employee_id=$1",[id]);
+      const old=await current();
+      await rejectWithoutAudit(onBehalf);
+      const completed=await onBehalf();
+      assert.equal(completed.statusCode,200,JSON.stringify(completed.body));
+      assert.equal((await current()).supervisor_override_reason,null);
+      await assertAudit('submit_timecard_on_behalf',old);
+      const newSignature=await current();
+      await rejectWithoutAudit(returnCard);
+      const returned=await returnCard();
+      assert.equal(returned.statusCode,200,JSON.stringify(returned.body));
+      assert.equal((await current()).employee_signed_at,null);
+      await assertAudit('return_timecard',newSignature);
+      // First-time staff signoff also works without a unique period constraint.
+      const newId=1311;
+      await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES($1,'Fixture','First staff signoff',10)",[newId]);
+      const concurrent=await Promise.all([1,2].map(()=>call(leave,'/leave/submit-timecard-on-behalf',staff,{employee_id:newId,reason:'Fixture'})));
+      for(const first of concurrent)assert.equal(first.statusCode,200,JSON.stringify(first.body));
+      assert.equal(concurrent[0].body.approval.id,concurrent[1].body.approval.id);
+      assert.equal((await owner.query('SELECT count(*)::int n FROM pay_period_approvals WHERE employee_id=$1',[newId])).rows[0].n,1);
+    }
+
     // Assignment mutations and mandatory audit records are indivisible.
     {
       const team=createTeamStructureRouter({...shared,canManageTeamStructure:async()=>true});

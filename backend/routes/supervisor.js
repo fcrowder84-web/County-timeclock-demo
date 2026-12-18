@@ -1,6 +1,7 @@
 'use strict';
 
 const {writePunchAudit}=require('../lib/punch-audit');
+const {writeAudit}=require('../lib/audit-log');
 const express = require('express');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const {visibleRecurringConflictDays,assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
@@ -852,14 +853,14 @@ function createSupervisorRouter({
            VALUES($1,$2,'returned',$3)`,
           [employeeId, returnText, supervisorNote],
         );
-        await client.query('COMMIT');
-
-        await audit(req.user.id, 'return_timecard', 'employee', employeeId, {
+        await writeAudit(client,req.user.id,'return_timecard','employee',employeeId,{
           target_stage: targetStage,
           note: supervisorNote,
           pay_period_start: period.pay_period_start,
           pay_period_end: period.pay_period_end,
-        },client);
+          previous_approval:approval,
+        });
+        await client.query('COMMIT');
         return res.json({ message: returnText });
       } catch (err) {
         if (client) await client.query('ROLLBACK').catch(() => {});

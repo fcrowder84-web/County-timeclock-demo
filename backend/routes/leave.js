@@ -4,6 +4,7 @@ const {invalidateApprovals,assertNoPendingPunchCorrections}=require('../lib/payr
 
 const express = require('express');
 const {summarizeTimecard}=require('../lib/timecard-summary');
+const {writeAudit}=require('../lib/audit-log');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const {assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 const {
@@ -793,27 +794,35 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
 
       await assertNoPendingPunchCorrections(client,employeeId,period);
       await assertRecurringReadyForSignoff(recurringReviewCheck,client,employeeId,period);
-      const result = await client.query(
-        `INSERT INTO pay_period_approvals(
-           employee_id,pay_period_start,pay_period_end,employee_signed_at,status
-         ) VALUES($1,$2,$3,NOW(),'employee_submitted')
-         ON CONFLICT(employee_id,pay_period_start,pay_period_end)
-         DO UPDATE SET employee_signed_at=NOW(),
-                       supervisor_approved_at=NULL,
-                       supervisor_employee_id=NULL,
-                       payroll_finalized_at=NULL,
-                       payroll_finalized_by=NULL,
-                       status='employee_submitted'
-         RETURNING *`,
-        [employeeId, period.pay_period_start, period.pay_period_end],
-      );
+      // The repository schema does not require a unique employee/period key.
+      // The employee lock and locked approval above serialize update or insert.
+      const result = existingApproval
+        ? await client.query(
+          `UPDATE pay_period_approvals
+              SET employee_signed_at=NOW(),
+                  supervisor_approved_at=NULL,
+                  supervisor_employee_id=NULL,
+                  supervisor_override_reason=NULL,
+                  payroll_finalized_at=NULL,
+                  payroll_finalized_by=NULL,
+                  status='employee_submitted'
+            WHERE id=$1 RETURNING *`,
+          [existingApproval.id],
+        )
+        : await client.query(
+          `INSERT INTO pay_period_approvals(
+             employee_id,pay_period_start,pay_period_end,employee_signed_at,status
+           ) VALUES($1,$2,$3,NOW(),'employee_submitted') RETURNING *`,
+          [employeeId, period.pay_period_start, period.pay_period_end],
+        );
 
-      await client.query('COMMIT');
-      await audit(req.user.id, 'submit_timecard_on_behalf', 'employee', employeeId, {
+      await writeAudit(client,req.user.id,'submit_timecard_on_behalf','employee',employeeId,{
         ...period,
         reason: String(req.body.reason || '').trim() || null,
         reopened_finalized_timecard:Boolean(existingApproval?.payroll_finalized_at),
-      },client);
+        previous_approval:existingApproval,
+      });
+      await client.query('COMMIT');
       return res.json({
         message: 'Timecard completed on behalf of employee and sent for supervisor review',
         approval: result.rows[0],
