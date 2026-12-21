@@ -1074,6 +1074,10 @@ async function main(){
       assert.equal((await owner.query("SELECT count(*)::int n FROM time_change_requests WHERE id=ANY($1::int[]) AND status='pending'",[[legacyId,duplicate]])).rows[0].n,2);
     }
 
+    const tenthManager={id:1,role:'admin',app_admin_scope:'all',permissions:['app_admin']};
+    const callTenthCorrection=async(router,path,user,body)=>{
+      const r=makeRes();await route(router,'post',path)({user,body},r);return r;
+    };
     // Tenth review: a legacy unresolved overnight shift reaches into the next
     // pay period. None of the correction workflows may insert overlapping pay.
     {
@@ -1084,10 +1088,10 @@ async function main(){
       const employee=createEmployeeRouter(options);
       const requests=[];
       for(const requested_punch of ['2026-11-02 00:15','2026-11-02 00:30']){
-        const r=await callCorrection(employee,'/employee/request-time-change',{id},{requested_punch,employee_reason:'Verify overlap'});
+        const r=await callTenthCorrection(employee,'/employee/request-time-change',{id},{requested_punch,employee_reason:'Verify overlap'});
         assert.equal(r.statusCode,200,JSON.stringify(r.body));requests.push(r.body.request_id);
       }
-      const both=await callCorrection(employee,'/supervisor/approve-single-punch',manager,{request_id:requests[0],companion_request_id:requests[1]});
+      const both=await callTenthCorrection(employee,'/supervisor/approve-single-punch',tenthManager,{request_id:requests[0],companion_request_id:requests[1]});
       assert.equal(both.statusCode,409,JSON.stringify(both.body));assert.match(both.body.error,/overlap/);
       assert.equal((await owner.query("SELECT count(*)::int n FROM time_change_requests WHERE id=ANY($1::int[]) AND status='pending'",[requests])).rows[0].n,2);
       const mutation=await liveApp.connect();
@@ -1108,12 +1112,12 @@ async function main(){
       await owner.query('DELETE FROM time_change_requests WHERE id=ANY($1::int[])',[requests]);
       await owner.query("INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(1401,'2026-11-02 00:15','2026-11-02 00:45','closed')");
       assert.deepEqual(await recurringPayrollReviewDays(liveApp,id,nextPeriod),[day]);
-      const sign=await callCorrection(employee,'/submit-timecard',{id,permissions:['submit_timecard']},{});
+      const sign=await callTenthCorrection(employee,'/submit-timecard',{id,permissions:['submit_timecard']},{});
       assert.equal(sign.statusCode,409,JSON.stringify(sign.body));assert.match(sign.body.error,/punch timestamps need review/);
       assert.equal((await owner.query('SELECT count(*)::int n FROM pay_period_approvals WHERE employee_id=$1',[id])).rows[0].n,0);
       const payroll=createPayrollRouter({...options,recurringConflictCheck:recurringPayrollReviewDays});
       for(const path of ['/payroll/print-timecards','/payroll/export-current-period']){
-        const r=makeRes();await route(payroll,'get',path)({user:manager},r);
+        const r=makeRes();await route(payroll,'get',path)({user:tenthManager},r);
         assert.equal(r.statusCode,409,JSON.stringify(r.body));
         assert.deepEqual(r.body.recurring_conflicts,[{employee_id:id,dates:[day]}]);
         assert(!r.body.rows&&!r.body.timecard_summaries);
@@ -1130,7 +1134,7 @@ async function main(){
           (1402,'2026-11-01 01:15','2026-11-01 01:30','2026-11-01 06:15Z','2026-11-01 06:30Z','closed')`);
       const payroll=createPayrollRouter({...shared,canAccessEmployee:async(_u,eid)=>Number(eid)===id,recurringConflictCheck:recurringPayrollReviewDays});
       for(const path of ['/payroll/print-timecards','/payroll/export-current-period']){
-        const r=makeRes();await route(payroll,'get',path)({user:manager},r);
+        const r=makeRes();await route(payroll,'get',path)({user:tenthManager},r);
         assert.equal(r.statusCode,200,JSON.stringify(r.body));
         assert.deepEqual(r.body.rows.map(row=>row.clock_in_raw.toISOString()),['2026-11-01T05:45:00.000Z','2026-11-01T06:15:00.000Z']);
         assert.deepEqual(r.body.rows.map(row=>row.clock_in_label),['01:45 AM (UTC-04:00)','01:15 AM (UTC-05:00)']);
@@ -1147,11 +1151,11 @@ async function main(){
         (1403,'2026-10-27 08:00','2026-10-27 12:00','closed'),
         (1403,'2026-10-27 13:00','2026-10-27 17:00','closed') RETURNING id`);
       const employee=createEmployeeRouter(shared);
-      const pending=await callCorrection(employee,'/employee/request-time-change',{id},{time_entry_id:entries[1].id,requested_clock_out:'2026-10-27 17:30',employee_reason:'Pending second interval'});
+      const pending=await callTenthCorrection(employee,'/employee/request-time-change',{id},{time_entry_id:entries[1].id,requested_clock_out:'2026-10-27 17:30',employee_reason:'Pending second interval'});
       assert.equal(pending.statusCode,200,JSON.stringify(pending.body));
       const before=(await owner.query('SELECT * FROM time_entries WHERE employee_id=$1 ORDER BY id',[id])).rows;
       const quick=createQuickPunchRouter(shared);
-      const denied=await callCorrection(quick,'/delete-punch',manager,{time_entry_id:entries[0].id,punch_kind:'out',reason:'Staff remove first interval endpoint'});
+      const denied=await callTenthCorrection(quick,'/delete-punch',tenthManager,{time_entry_id:entries[0].id,punch_kind:'out',reason:'Staff remove first interval endpoint'});
       assert.equal(denied.statusCode,409,JSON.stringify(denied.body));
       assert.match(denied.body.error,/pending punch corrections/);
       assert.deepEqual((await owner.query('SELECT * FROM time_entries WHERE employee_id=$1 ORDER BY id',[id])).rows,before);
