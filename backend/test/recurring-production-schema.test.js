@@ -1357,6 +1357,8 @@ async function main(){
       await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,active,is_active) VALUES
         (1502,'Inactive','Pending',10,false,false),(1503,'Inactive','OutsidePeriod',10,false,false),
         (1504,'Inactive','OutOfScope',10,false,false),(1505,'Active','Pending',10,true,true);
+        INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES
+        (1502,'2099-02-01',NULL,'fixture'),(1505,'2099-02-01',NULL,'fixture') ON CONFLICT DO NOTHING;
         INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id) VALUES
         (1502,'2099-02-02','sick',16,'pending',1),(1503,'2099-03-01','sick',16,'pending',1),
         (1504,'2099-02-02','sick',16,'pending',1),(1505,'2099-02-02','vacation',32,'pending',1)`);
