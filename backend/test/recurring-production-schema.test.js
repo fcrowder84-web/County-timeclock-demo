@@ -23,6 +23,7 @@ const {installTimecardOverrides}=require('../routes/timecard-overrides');
 const {createRecurringSchedulesRouter}=require('../routes/recurring-schedules');
 const express=require('express');
 const {loadExtraHoursSummary}=require('../lib/timecard-extra-approval');
+const {isPayrollSchemaReady,EXPECTED_SCHEMA_VERSION}=require('../lib/payroll-schema-readiness');
 
 async function main(){
   const url=new URL(process.env.RECURRING_TEST_DATABASE_URL||'');
@@ -101,6 +102,24 @@ async function main(){
     assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,false);
     await owner.query('ALTER TABLE recurring_generation_days DROP COLUMN readiness_drift');
     assert.equal((await app.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
+    assert.equal(await isPayrollSchemaReady(app),true);
+    // The app must not trust an obsolete function's self-certified readiness.
+    // Reproduce the old schema contract in a rolled-back disposable transaction.
+    const obsolete=await owner.connect();
+    try {
+      await obsolete.query('BEGIN');
+      await obsolete.query(`UPDATE recurring_schema_version SET version=2;
+        ALTER TABLE pay_period_approvals DROP CONSTRAINT pay_period_approvals_employee_period_unique;
+        CREATE OR REPLACE FUNCTION recurring_schema_ready() RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT true $$;`);
+      await obsolete.query('SET LOCAL ROLE timeclock_app');
+      assert.equal((await obsolete.query('SELECT recurring_schema_ready() AS ready')).rows[0].ready,true);
+      assert.equal(await isPayrollSchemaReady(obsolete),false,'Old revision must not be healthy');
+      await obsolete.query('RESET ROLE');
+      await obsolete.query('UPDATE recurring_schema_version SET version=$1',[EXPECTED_SCHEMA_VERSION]);
+      await obsolete.query('SET LOCAL ROLE timeclock_app');
+      assert.equal(await isPayrollSchemaReady(obsolete),false,'Even the right revision requires the effective unique constraint');
+    }finally{await obsolete.query('ROLLBACK');obsolete.release();}
+    assert.equal(await isPayrollSchemaReady(app),true);
     // Competing writes on separate application-role connections must not
     // create two approvals for the same employee/period.
     const raceSql="INSERT INTO pay_period_approvals(employee_id,pay_period_start,pay_period_end,status) VALUES(3,'2026-09-07','2026-09-20','open')";
@@ -1055,6 +1074,90 @@ async function main(){
       assert.equal((await owner.query("SELECT count(*)::int n FROM time_change_requests WHERE id=ANY($1::int[]) AND status='pending'",[[legacyId,duplicate]])).rows[0].n,2);
     }
 
+    // Tenth review: a legacy unresolved overnight shift reaches into the next
+    // pay period. None of the correction workflows may insert overlapping pay.
+    {
+      const id=1401,day='2026-11-02',nextPeriod={pay_period_start:day,pay_period_end:'2026-11-15'};
+      const options={...shared,getRequestedPayPeriod:async()=>nextPeriod,canAccessEmployee:async(_u,eid)=>Number(eid)===id};
+      await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1401,'Fixture','Overnight overlap',10);
+        INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(1401,'2026-11-01 01:30','2026-11-02 00:45','closed')`);
+      const employee=createEmployeeRouter(options);
+      const requests=[];
+      for(const requested_punch of ['2026-11-02 00:15','2026-11-02 00:30']){
+        const r=await callCorrection(employee,'/employee/request-time-change',{id},{requested_punch,employee_reason:'Verify overlap'});
+        assert.equal(r.statusCode,200,JSON.stringify(r.body));requests.push(r.body.request_id);
+      }
+      const both=await callCorrection(employee,'/supervisor/approve-single-punch',manager,{request_id:requests[0],companion_request_id:requests[1]});
+      assert.equal(both.statusCode,409,JSON.stringify(both.body));assert.match(both.body.error,/overlap/);
+      assert.equal((await owner.query("SELECT count(*)::int n FROM time_change_requests WHERE id=ANY($1::int[]) AND status='pending'",[requests])).rows[0].n,2);
+      const mutation=await liveApp.connect();
+      try {
+        for(const rebuild of [
+          ()=>replaceDayPunchSequence({client:mutation,employeeId:id,workDate:day,punches:[day+' 00:15',day+' 00:30'],actorEmployeeId:1,reason:'Overlap fixture'}),
+          ()=>insertPunchIntoSequence({client:mutation,employeeId:id,punchAt:day+' 00:15',actorEmployeeId:1,reason:'Overlap fixture'})
+        ]){
+          await mutation.query('BEGIN');
+          await mutation.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[id]);
+          await assert.rejects(rebuild(),e=>e.statusCode===409&&/overlap/.test(e.message));
+          await mutation.query('ROLLBACK');
+        }
+      }finally{await mutation.query('ROLLBACK');mutation.release();}
+      assert.equal((await owner.query('SELECT count(*)::int n FROM time_entries WHERE employee_id=$1 AND deleted_at IS NULL',[id])).rows[0].n,1);
+      // Simulate already-existing bad data. The independent payroll gate
+      // must still reject even after the earlier request is no longer pending.
+      await owner.query('DELETE FROM time_change_requests WHERE id=ANY($1::int[])',[requests]);
+      await owner.query("INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(1401,'2026-11-02 00:15','2026-11-02 00:45','closed')");
+      assert.deepEqual(await recurringPayrollReviewDays(liveApp,id,nextPeriod),[day]);
+      const sign=await callCorrection(employee,'/submit-timecard',{id,permissions:['submit_timecard']},{});
+      assert.equal(sign.statusCode,409,JSON.stringify(sign.body));assert.match(sign.body.error,/punch timestamps need review/);
+      assert.equal((await owner.query('SELECT count(*)::int n FROM pay_period_approvals WHERE employee_id=$1',[id])).rows[0].n,0);
+      const payroll=createPayrollRouter({...options,recurringConflictCheck:recurringPayrollReviewDays});
+      for(const path of ['/payroll/print-timecards','/payroll/export-current-period']){
+        const r=makeRes();await route(payroll,'get',path)({user:manager},r);
+        assert.equal(r.statusCode,409,JSON.stringify(r.body));
+        assert.deepEqual(r.body.recurring_conflicts,[{employee_id:id,dates:[day]}]);
+        assert(!r.body.rows&&!r.body.timecard_summaries);
+      }
+    }
+
+    // Print/export must retain actual chronological order and identify both
+    // fall-back occurrences, without changing existing wall-label fields.
+    {
+      const id=1402;
+      await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1402,'Fixture','Chronological DST',10);
+        INSERT INTO time_entries(employee_id,clock_in,clock_out,clock_in_instant,clock_out_instant,status) VALUES
+          (1402,'2026-11-01 01:45','2026-11-01 01:05','2026-11-01 05:45Z','2026-11-01 06:05Z','closed'),
+          (1402,'2026-11-01 01:15','2026-11-01 01:30','2026-11-01 06:15Z','2026-11-01 06:30Z','closed')`);
+      const payroll=createPayrollRouter({...shared,canAccessEmployee:async(_u,eid)=>Number(eid)===id,recurringConflictCheck:recurringPayrollReviewDays});
+      for(const path of ['/payroll/print-timecards','/payroll/export-current-period']){
+        const r=makeRes();await route(payroll,'get',path)({user:manager},r);
+        assert.equal(r.statusCode,200,JSON.stringify(r.body));
+        assert.deepEqual(r.body.rows.map(row=>row.clock_in_raw.toISOString()),['2026-11-01T05:45:00.000Z','2026-11-01T06:15:00.000Z']);
+        assert.deepEqual(r.body.rows.map(row=>row.clock_in_label),['01:45 AM (UTC-04:00)','01:15 AM (UTC-05:00)']);
+        assert.deepEqual(r.body.rows.map(row=>row.clock_out_label),['01:05 AM (UTC-05:00)','01:30 AM (UTC-05:00)']);
+        assert.equal(r.body.timecard_summaries[id].period.total_worked_hours,0.5);
+      }
+    }
+
+    // Staff removal must not change an interval covered by another pending request.
+    {
+      const id=1403;
+      await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1403,'Fixture','Pending reconstruction',10)");
+      const {rows:entries}=await owner.query(`INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES
+        (1403,'2026-10-27 08:00','2026-10-27 12:00','closed'),
+        (1403,'2026-10-27 13:00','2026-10-27 17:00','closed') RETURNING id`);
+      const employee=createEmployeeRouter(shared);
+      const pending=await callCorrection(employee,'/employee/request-time-change',{id},{time_entry_id:entries[1].id,requested_clock_out:'2026-10-27 17:30',employee_reason:'Pending second interval'});
+      assert.equal(pending.statusCode,200,JSON.stringify(pending.body));
+      const before=(await owner.query('SELECT * FROM time_entries WHERE employee_id=$1 ORDER BY id',[id])).rows;
+      const quick=createQuickPunchRouter(shared);
+      const denied=await callCorrection(quick,'/delete-punch',manager,{time_entry_id:entries[0].id,punch_kind:'out',reason:'Staff remove first interval endpoint'});
+      assert.equal(denied.statusCode,409,JSON.stringify(denied.body));
+      assert.match(denied.body.error,/pending punch corrections/);
+      assert.deepEqual((await owner.query('SELECT * FROM time_entries WHERE employee_id=$1 ORDER BY id',[id])).rows,before);
+      assert.equal((await owner.query('SELECT status FROM time_change_requests WHERE id=$1',[pending.body.request_id])).rows[0].status,'pending');
+    }
+
     // Explicit signoff history is durable, including an authorized staff return.
     {
       const id=1310;
@@ -1108,7 +1211,7 @@ async function main(){
       assert.equal(returned.statusCode,200,JSON.stringify(returned.body));
       assert.equal((await current()).employee_signed_at,null);
       await assertAudit('return_timecard',newSignature);
-      // First-time staff signoff also works without a unique period constraint.
+      // First-time concurrent staff signoff creates only one approval.
       const newId=1311;
       await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES($1,'Fixture','First staff signoff',10)",[newId]);
       const concurrent=await Promise.all([1,2].map(()=>call(leave,'/leave/submit-timecard-on-behalf',staff,{employee_id:newId,reason:'Fixture'})));

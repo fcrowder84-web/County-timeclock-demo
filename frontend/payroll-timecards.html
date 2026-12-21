@@ -312,8 +312,8 @@
         function punchList(entries) {
             const punches = [];
             entries.forEach(entry => {
-                if (entry.clock_in) punches.push(entry.clock_in+(entry.system_generated?' [SYSTEM GENERATED]':''));
-                punches.push(entry.clock_in_raw && entry.hours_worked == null ? "MISSING" : (entry.clock_out || "OPEN"));
+                if (entry.clock_in) punches.push((entry.clock_in_label||entry.clock_in)+(entry.system_generated?' [SYSTEM GENERATED]':''));
+                punches.push(entry.clock_in_raw && entry.hours_worked == null ? "MISSING" : (entry.clock_out_label || entry.clock_out || "OPEN"));
             });
             return punches;
         }

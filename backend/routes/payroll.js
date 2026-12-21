@@ -129,6 +129,15 @@ function assertUniquePayrollRows(rows) {
   }
 }
 
+const payrollOffset=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',timeZoneName:'longOffset'});
+function addPayrollPunchLabels(rows) {
+  for(const row of rows) for(const endpoint of ['clock_in','clock_out']){
+    const label=row[endpoint],instant=row[endpoint+'_raw'];
+    const offset=instant&&row[endpoint+'_needs_offset']?
+      payrollOffset.formatToParts(new Date(instant)).find(part=>part.type==='timeZoneName')?.value:null;
+    row[endpoint+'_label']=offset?label+' ('+offset.replace('GMT','UTC')+')':label;
+  }
+}
 async function assertRecurringOutputReady(db,employeeIds,period,check){
   if(!check)return;
   const conflicts=[];
@@ -258,6 +267,8 @@ function createPayrollRouter({
              recurring_resolved_instant(te.clock_in,te.clock_in_instant) AS clock_in_raw,
              recurring_resolved_instant(te.clock_out,te.clock_out_instant) AS clock_out_raw,
              (te.id IS NOT NULL AND (recurring_resolved_instant(te.clock_in,te.clock_in_instant) IS NULL OR (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,te.clock_out_instant) IS NULL))) AS dst_unresolved,
+             (te.clock_in IS NOT NULL AND recurring_resolved_instant(te.clock_in,NULL) IS NULL) AS clock_in_needs_offset,
+             (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,NULL) IS NULL) AS clock_out_needs_offset,
              to_char(te.clock_in,'HH12:MI AM') AS clock_in,
              CASE WHEN te.clock_out IS NULL THEN '' ELSE to_char(te.clock_out,'HH12:MI AM') END AS clock_out,
              CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM (recurring_resolved_instant(te.clock_out,te.clock_out_instant)-recurring_resolved_instant(te.clock_in,te.clock_in_instant)))/3600)::numeric,2)
@@ -309,7 +320,7 @@ function createPayrollRouter({
                   AND period_leave.status IN ('pending','approved')
              )
            )
-           ORDER BY d.name,e.last_name,e.first_name,te.clock_in`,
+           ORDER BY d.name,e.last_name,e.first_name,e.id,clock_in_raw NULLS LAST,te.id`,
           [period.pay_period_start,period.pay_period_end],
         );
         const rows=await filterRowsByScope(
@@ -318,6 +329,7 @@ function createPayrollRouter({
         assertUniquePayrollRows(rows);
         const employeeIds=[...new Set(rows.map(row=>Number(row.employee_id)).filter(Number.isInteger))];
         await assertRecurringOutputReady(db,employeeIds,period,recurringConflictCheck);
+        addPayrollPunchLabels(rows);
         let leaveRows=[];
         let lunchSettings=[];
         let lunchWaivers=[];
@@ -434,6 +446,8 @@ function createPayrollRouter({
              recurring_resolved_instant(te.clock_in,te.clock_in_instant) AS clock_in_raw,
              recurring_resolved_instant(te.clock_out,te.clock_out_instant) AS clock_out_raw,
              (te.id IS NOT NULL AND (recurring_resolved_instant(te.clock_in,te.clock_in_instant) IS NULL OR (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,te.clock_out_instant) IS NULL))) AS dst_unresolved,
+             (te.clock_in IS NOT NULL AND recurring_resolved_instant(te.clock_in,NULL) IS NULL) AS clock_in_needs_offset,
+             (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,NULL) IS NULL) AS clock_out_needs_offset,
              to_char(te.clock_in,'HH12:MI AM') AS clock_in,
              CASE WHEN te.clock_out IS NULL THEN '' ELSE to_char(te.clock_out,'HH12:MI AM') END AS clock_out,
              CASE WHEN te.clock_out IS NOT NULL THEN ROUND((EXTRACT(EPOCH FROM (recurring_resolved_instant(te.clock_out,te.clock_out_instant)-recurring_resolved_instant(te.clock_in,te.clock_in_instant)))/3600)::numeric,2)
@@ -481,7 +495,7 @@ function createPayrollRouter({
              OR EXISTS (SELECT 1 FROM leave_entries period_leave WHERE period_leave.employee_id=e.id
                AND period_leave.leave_date BETWEEN $1::date AND $2::date AND period_leave.status IN ('pending','approved'))
            )
-           ORDER BY d.name,e.last_name,e.first_name,te.clock_in`,
+           ORDER BY d.name,e.last_name,e.first_name,e.id,clock_in_raw NULLS LAST,te.id`,
           [period.pay_period_start,period.pay_period_end],
         );
         const rows=await filterRowsByScope(
@@ -490,6 +504,7 @@ function createPayrollRouter({
         assertUniquePayrollRows(rows);
         const employeeIds=[...new Set(rows.map(row=>Number(row.employee_id)).filter(Number.isInteger))];
         await assertRecurringOutputReady(db,employeeIds,period,recurringConflictCheck);
+        addPayrollPunchLabels(rows);
         let leaveRows=[];
         let lunchSettings=[];
         let lunchWaivers=[];

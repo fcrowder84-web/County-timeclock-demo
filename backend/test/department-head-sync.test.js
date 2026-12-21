@@ -9,7 +9,7 @@ const uuid=id=>'00000000-0000-4000-8000-'+String(id).padStart(12,'0');
 const localDepartment=id=>typeof id==='string'&&id.startsWith('00000000-')?Number(id.slice(-12)):id;
 const {syncOrganizationalDepartmentHead}=require('../lib/department-head-sync');
 const server=fs.readFileSync(require.resolve('../server'),'utf8');
-const syncSource=server.slice(server.indexOf('const APPLICATION_ROLES='),server.indexOf("app.post('/admin/sync-portal-directory'"));
+const syncSource=server.slice(server.indexOf('const APPLICATION_ROLES='),server.indexOf("let payrollStartupReady="));
 const compact=sql=>String(sql).replace(/\s+/g,' ').trim();
 
 // Execute the production auth and full-directory entry points against one

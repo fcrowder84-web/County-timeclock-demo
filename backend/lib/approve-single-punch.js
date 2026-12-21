@@ -3,7 +3,7 @@
 const {writePunchAudit}=require('./punch-audit');
 const {lockEmployeeMutation}=require('./employee-mutation-lock');
 const { insertPunchIntoSequence } = require('./punch-sequence');
-const {requestedEvent,REQUEST_COLUMNS}=require('./punch-timestamps');
+const {requestedEvent,REQUEST_COLUMNS,assertNoPunchOverlap}=require('./punch-timestamps');
 const {
   requireReopenForFinalized,
   invalidateApprovals,
@@ -120,6 +120,10 @@ function createApproveSinglePunchHandler({ pool, audit, canAccessEmployee }) {
             employeeId:request.employee_id,
             timestamps:[firstAt,secondAt],
             canAccessEmployee,
+          });
+
+          await assertNoPunchOverlap(client,request.employee_id,null,{
+            clock_in:firstAt,clock_out:secondAt,clock_in_instant:pair[0].instant,clock_out_instant:pair[1].instant,
           });
 
           const inserted = await client.query(

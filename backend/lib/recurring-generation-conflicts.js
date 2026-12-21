@@ -1,6 +1,7 @@
 'use strict';
 const {findFixedHoliday}=require('./holiday-calendar');
 const {summarizeTimecard}=require('./timecard-summary');
+const {unresolvedPunchSQL,punchTouchesDatesSQL}=require('./punch-timestamps');
 
 // Use the same eligibility filter in bulk payroll and date coverage. A
 // deactivated employee's earned/uncertain days remain visible. If no removal
@@ -96,9 +97,9 @@ async function loadCoverageRows(db,ids,period,{includeFuture=true,dates=null}={}
     EXISTS(SELECT 1 FROM recurring_employment_gaps gap WHERE gap.employee_id=c.employee_id
       AND (gap.start_date IS NULL OR gap.start_date<=c.day) AND (gap.end_date IS NULL OR gap.end_date>=c.day)) employment_uncertain,
     EXISTS(SELECT 1 FROM time_entries te
-      WHERE te.employee_id=c.employee_id AND te.deleted_at IS NULL AND te.clock_in>=c.day AND te.clock_in<c.day+interval '1 day'
-      AND (recurring_resolved_instant(te.clock_in,te.clock_in_instant) IS NULL OR
-        (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,te.clock_out_instant) IS NULL))) dst_uncertain,
+      WHERE te.employee_id=c.employee_id AND te.deleted_at IS NULL
+      AND ${punchTouchesDatesSQL('te','c.day','c.day')}
+      AND ${unresolvedPunchSQL('te')}) dst_uncertain,
     (SELECT count(*) FROM recurring_coverage_changes ch WHERE ch.employee_id=c.employee_id AND ch.starts_on<=c.day AND (ch.ends_on IS NULL OR ch.ends_on>=c.day)) AS input_revision,
     COALESCE((SELECT jsonb_agg(jsonb_build_array(te.id,te.clock_in,te.clock_out,EXTRACT(EPOCH FROM te.clock_in_instant),EXTRACT(EPOCH FROM te.clock_out_instant),EXTRACT(EPOCH FROM te.deleted_at)) ORDER BY te.id)
       FROM time_entries te WHERE te.employee_id=c.employee_id AND te.clock_in>=c.day AND te.clock_in<c.day+interval '1 day'),'[]'::jsonb) punch_facts,
@@ -138,11 +139,15 @@ async function coverageByEmployee(db,ids,period,options){
 async function unresolvedRecurringDays(db,id,period,options){return (await coverageByEmployee(db,[id],period,options)).get(Number(id))||[];}
 async function unresolvedTimestampDays(db,ids,period){
   if(!ids.length)return new Map();
-  const r=await db.query(`SELECT DISTINCT employee_id,to_char(clock_in,'YYYY-MM-DD') work_date FROM time_entries
-    WHERE employee_id=ANY($1::int[]) AND deleted_at IS NULL AND clock_in >= $2::date AND clock_in < ($3::date+interval '1 day')
-      AND (recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
-        (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL))
-    ORDER BY employee_id,work_date`,[ids,period.pay_period_start,period.pay_period_end]);
+  // Include every affected date in the requested window, not only the
+  // entry's original clock-in date. Bound expansion to this pay period.
+  const r=await db.query(`SELECT DISTINCT te.employee_id,to_char(d.day,'YYYY-MM-DD') work_date
+    FROM time_entries te
+    CROSS JOIN LATERAL generate_series(GREATEST(te.clock_in::date,$2::date)::timestamp,
+      LEAST(COALESCE(te.clock_out,te.clock_in)::date,$3::date)::timestamp,interval '1 day') d(day)
+    WHERE te.employee_id=ANY($1::int[]) AND te.deleted_at IS NULL
+      AND ${punchTouchesDatesSQL('te','$2::date','$3::date')} AND ${unresolvedPunchSQL('te')}
+    ORDER BY te.employee_id,work_date`,[ids,period.pay_period_start,period.pay_period_end]);
   return groupDates(r.rows);
 }
 async function recurringReviewDaysByEmployee(db,ids,period,options){

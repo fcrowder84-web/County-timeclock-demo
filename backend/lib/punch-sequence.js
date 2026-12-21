@@ -1,7 +1,7 @@
 'use strict';
 
 const {writePunchAudit}=require('./punch-audit');
-const {parsePunchEvent,parsePunchTimestamp,retained,wallInput,WALL_COLUMNS,assertSameDayEntries,resolveEndpoint}=require('./punch-timestamps');
+const {parsePunchEvent,parsePunchTimestamp,retained,wallInput,WALL_COLUMNS,assertSameDayEntries,resolveEndpoint,assertNoPunchOverlap}=require('./punch-timestamps');
 function eventPair(events,i) {
   return {clock_in:events[i].timestamp,clock_out:events[i+1]?.timestamp||null,
     clock_in_instant:events[i].instant,clock_out_instant:events[i+1]?.instant||null};
@@ -10,6 +10,22 @@ function changedPair(row,next) {
   return +retained(row,'clock_in').instant!==+next.clock_in_instant ||
     Boolean(row.clock_out)!==Boolean(next.clock_out) ||
     (row.clock_out && +retained(row,'clock_out').instant!==+next.clock_out_instant);
+}
+
+// Each rebuild is prepared from locked rows. Check every resulting pair
+// against rows outside that rebuild, including earlier overnight intervals.
+async function validateRebuild(client,employeeId,entries,desired) {
+  const excluded=entries.map(row=>Number(row.id));
+  for(const pair of desired) await assertNoPunchOverlap(client,employeeId,null,pair,excluded);
+}
+async function assertNoLinkedPending(client,employeeId,entries,ignoreRequestId=null) {
+  if(!entries.length)return;
+  const pending=await client.query(
+    `SELECT id FROM time_change_requests
+      WHERE employee_id=$1 AND status='pending' AND time_entry_id=ANY($2::int[])
+        AND ($3::int IS NULL OR id<>$3::int) LIMIT 1`,
+    [employeeId,entries.map(row=>Number(row.id)),ignoreRequestId]);
+  if(pending.rows.length)throw Object.assign(new Error('Resolve pending punch corrections on this date before rebuilding the punch sequence'),{statusCode:409});
 }
 
 async function insertPunchIntoSequence({
@@ -37,24 +53,7 @@ async function insertPunchIntoSequence({
   const entries = entriesResult.rows;
   assertSameDayEntries(entries,punchAt.slice(0,10));
 
-  if (entries.length) {
-    const entryIds = entries.map((row) => Number(row.id));
-    const linkedPending = await client.query(
-      `SELECT id
-         FROM time_change_requests
-        WHERE employee_id=$1
-          AND status='pending'
-          AND time_entry_id=ANY($2::int[])
-          AND ($3::int IS NULL OR id<>$3::int)
-        LIMIT 1`,
-      [employeeId, entryIds, ignoreRequestId],
-    );
-    if (linkedPending.rows.length) {
-      const error = new Error('Resolve the other pending punch correction on this date before inserting another punch');
-      error.statusCode = 409;
-      throw error;
-    }
-  }
+  await assertNoLinkedPending(client,employeeId,entries,ignoreRequestId);
 
   const events = [];
   for (const entry of entries) {
@@ -80,6 +79,8 @@ async function insertPunchIntoSequence({
   for (let i = 0; i < events.length; i += 2) {
     desired.push(eventPair(events,i));
   }
+
+  await validateRebuild(client,employeeId,entries,desired);
 
   // An existing open row is always the last row. If adding the missing punch
   // makes the event count even, close that row first so the one-open-punch
@@ -156,6 +157,7 @@ async function removePunchFromSequence({ client, employeeId, timeEntryId, punchK
   );
   const entries=entriesResult.rows;
   assertSameDayEntries(entries,wallInput(target.clock_in_wall||target.clock_in).slice(0,10));
+  await assertNoLinkedPending(client,employeeId,entries);
   const events=[];
   for (const entry of entries) {
     events.push({ ...retained(entry,'clock_in'),source_entry_id:Number(entry.id),source_kind:'in'});
@@ -167,6 +169,8 @@ async function removePunchFromSequence({ client, employeeId, timeEntryId, punchK
   events.sort((a,b)=>a.instant-b.instant);
   const desired=[];
   for(let i=0;i<events.length;i+=2) desired.push(eventPair(events,i));
+
+  await validateRebuild(client,employeeId,entries,desired);
 
   // Retire surplus rows before rebuilding so an old open row cannot collide
   // with the one-open-punch unique index during the transaction.
@@ -202,9 +206,12 @@ async function replaceDayPunchSequence({ client, employeeId, workDate, punches, 
   for(let i=0;i<events.length;i+=1){ if(!events[i].timestamp.startsWith(workDate+' ')){const e=new Error('All punches must be on the selected work date');e.statusCode=400;throw e;} if(i&&+events[i].instant===+events[i-1].instant){const e=new Error('Duplicate punch times are not allowed');e.statusCode=409;throw e;} }
   const old=(await client.query(`SELECT ${WALL_COLUMNS} FROM time_entries WHERE employee_id=$1 AND deleted_at IS NULL AND clock_in::date=$2::date ORDER BY recurring_resolved_instant(clock_in,clock_in_instant),id FOR UPDATE`,[employeeId,workDate])).rows;
   assertSameDayEntries(old,workDate);
-  if(old.length){const pending=await client.query(`SELECT id FROM time_change_requests WHERE employee_id=$1 AND status='pending' AND time_entry_id=ANY($2::int[]) LIMIT 1`,[employeeId,old.map(r=>Number(r.id))]);if(pending.rows.length){const e=new Error('Resolve pending punch corrections on this date before editing the day');e.statusCode=409;throw e;}}
+  await assertNoLinkedPending(client,employeeId,old);
+  const desired=[];
+  for(let i=0;i<events.length;i+=2)desired.push(eventPair(events,i));
+  await validateRebuild(client,employeeId,old,desired);
   for(const row of old){await writePunchAudit(client,row.id,actorEmployeeId,row,null,reason);await client.query(`UPDATE time_entries SET deleted_at=NOW(),deleted_by_employee_id=$2,deletion_reason=$3 WHERE id=$1 AND deleted_at IS NULL`,[row.id,actorEmployeeId,reason]);}
-  const created=[];for(let i=0;i<events.length;i+=2){const pair=eventPair(events,i),ci=pair.clock_in,co=pair.clock_out;const row=(await client.query(`INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status,clock_in_instant,clock_out_instant) VALUES($1,$2,$3,$4,CASE WHEN $3::timestamp IS NULL THEN 'open' ELSE 'closed' END,$5,$6) RETURNING *`,[employeeId,ci,co,reason,pair.clock_in_instant,pair.clock_out_instant])).rows[0];created.push(row);await writePunchAudit(client,row.id,actorEmployeeId,null,pair,reason);}
+  const created=[];for(const pair of desired){const ci=pair.clock_in,co=pair.clock_out;const row=(await client.query(`INSERT INTO time_entries(employee_id,clock_in,clock_out,notes,status,clock_in_instant,clock_out_instant) VALUES($1,$2,$3,$4,CASE WHEN $3::timestamp IS NULL THEN 'open' ELSE 'closed' END,$5,$6) RETURNING *`,[employeeId,ci,co,reason,pair.clock_in_instant,pair.clock_out_instant])).rows[0];created.push(row);await writePunchAudit(client,row.id,actorEmployeeId,null,pair,reason);}
   return {entries:created,punch_count:events.length};
 }
 

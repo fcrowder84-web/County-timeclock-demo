@@ -1,4 +1,5 @@
 'use strict';
+const {unresolvedPunchSQL,punchTouchesDatesSQL}=require('../lib/punch-timestamps');
 const {writeAudit}=require('../lib/audit-log');
 const express = require('express');
 const {validateSchedule} = require('../lib/recurring-schedules');
@@ -184,9 +185,8 @@ function createRecurringSchedulesRouter({pool,requireUser,requireAnyPermission,c
           to_char(clock_out,'YYYY-MM-DD"T"HH24:MI:SS.US') clock_out_wall,
           recurring_resolved_instant(clock_in,clock_in_instant) resolved_in,
           recurring_resolved_instant(clock_out,clock_out_instant) resolved_out
-          FROM time_entries WHERE employee_id=$1 AND deleted_at IS NULL AND clock_in::date BETWEEN $2::date AND $3::date
-          AND (recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR
-            (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL)) ORDER BY clock_in,id`,
+          FROM time_entries WHERE employee_id=$1 AND deleted_at IS NULL AND ${punchTouchesDatesSQL('','$2::date','$3::date')}
+          AND ${unresolvedPunchSQL()} ORDER BY clock_in,id`,
           [id,dates[0],dates.at(-1)])).rows;
       });
       return res.json(rows);

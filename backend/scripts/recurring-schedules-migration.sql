@@ -13,7 +13,10 @@ DO $migration$
 DECLARE previous_signature text;
 actual_signature text;
 BEGIN
-  SELECT schema_signature INTO previous_signature FROM recurring_schema_version WHERE version=2;
+  IF EXISTS(SELECT 1 FROM recurring_schema_version WHERE version<>3) THEN
+    RAISE EXCEPTION 'Obsolete recurring draft schema; restore original-schema staging backup and rebuild before deploying revision 3';
+  END IF;
+  SELECT schema_signature INTO previous_signature FROM recurring_schema_version WHERE version=3;
   IF previous_signature IS NULL THEN
 -- No historical approval may be silently selected or removed. The constraint
 -- is installed under a bounded table lock and also prevents concurrent duplicates.
@@ -283,7 +286,7 @@ SELECT md5(jsonb_build_object(
 $signature$;
 GRANT SELECT ON recurring_schema_version TO timeclock_app;
 CREATE FUNCTION recurring_schema_ready() RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $ready$
- SELECT COALESCE((SELECT schema_signature=public.recurring_schema_signature() FROM public.recurring_schema_version WHERE version=2),false)
+ SELECT COALESCE((SELECT schema_signature=public.recurring_schema_signature() FROM public.recurring_schema_version WHERE version=3),false)
    AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.pay_period_approvals'::regclass
       AND conname='pay_period_approvals_employee_period_unique' AND contype='u' AND convalidated AND NOT condeferrable
       AND pg_get_constraintdef(oid)='UNIQUE (employee_id, pay_period_start, pay_period_end)')
@@ -338,7 +341,7 @@ $ready$;
   END IF;
   SELECT public.recurring_schema_signature() INTO actual_signature;
   IF previous_signature IS NULL THEN
-    INSERT INTO recurring_schema_version VALUES(2,actual_signature);
+    INSERT INTO recurring_schema_version VALUES(3,actual_signature);
   ELSIF previous_signature<>actual_signature THEN
     RAISE EXCEPTION 'Recurring schema differs from recorded migration; refusing retry';
   END IF;

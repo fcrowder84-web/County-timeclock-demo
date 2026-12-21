@@ -8,7 +8,7 @@ const { insertPunchIntoSequence, removePunchFromSequence, replaceDayPunchSequenc
 function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
 function iso(value) { return value == null ? null : new Date(value).toISOString(); }
 
-function makeClient(initialEntries = []) {
+function makeClient(initialEntries = [], {overlap=false,pending=[]}={}) {
   let nextId = Math.max(0, ...initialEntries.map((row) => Number(row.id))) + 1;
   const entries = initialEntries.map((row) => ({ ...row }));
   const audits = [];
@@ -18,6 +18,9 @@ function makeClient(initialEntries = []) {
     audits,
     async query(sql, params = []) {
       const text = compact(sql);
+      if(text.startsWith('SELECT id FROM time_entries WHERE employee_id=$1')&&text.includes('NOT(id=ANY($7::int[]))')){
+        return {rows:overlap?[{id:999}]:[]};
+      }
       if (text.includes('FROM time_entries WHERE id=$1') && text.includes('FOR UPDATE')) {
         const [id, employeeId] = params;
         return { rows: entries.filter((row) => Number(row.id)===Number(id) && Number(row.employee_id)===Number(employeeId) && !row.deleted_at).map((row)=>({...row})) };
@@ -32,7 +35,7 @@ function makeClient(initialEntries = []) {
         return { rows: entries.filter((row) => !row.deleted_at && iso(row.clock_in).slice(0, 10) === day).sort((a, b) => new Date(a.clock_in) - new Date(b.clock_in)).map((row) => ({ ...row })) };
       }
       if (text.includes('FROM time_change_requests') && text.includes('time_entry_id=ANY')) {
-        return { rows: [] };
+        return { rows: pending.filter(row=>params[1].includes(row.time_entry_id)&&row.id!==params[2]) };
       }
       if (text.startsWith('INSERT INTO time_entry_audit')) {
         audits.push(params);
@@ -174,6 +177,19 @@ function makeClient(initialEntries = []) {
   await assert.rejects(replaceDayPunchSequence({client,employeeId:7,workDate:'2026-09-20',punches:['2026-09-20 01:00','2026-09-20 23:00'],actorEmployeeId:22,reason:'Unsafe day editor'}),/overnight/);
   assert.equal(client.audits.length,0);
   assert.equal(client.entries[0].clock_out,'2026-09-21 01:00:00');
+  // A different linked entry's pending request blocks the entire rebuild.
+  const twoEntries=[
+    {id:81,employee_id:7,clock_in:'2026-09-20 08:00',clock_out:'2026-09-20 12:00'},
+    {id:82,employee_id:7,clock_in:'2026-09-20 13:00',clock_out:'2026-09-20 17:00'}
+  ];
+  client=makeClient(twoEntries,{pending:[{id:900,time_entry_id:82}]});
+  await assert.rejects(removePunchFromSequence({client,employeeId:7,timeEntryId:81,punchKind:'out',actorEmployeeId:22,reason:'Do not change another request'}),/Resolve pending/);
+  assert.deepStrictEqual(client.entries,twoEntries);
+  assert.equal(client.audits.length,0);
+  client=makeClient([],{overlap:true});
+  await assert.rejects(replaceDayPunchSequence({client,employeeId:7,workDate:'2026-11-02',punches:['2026-11-02 00:15','2026-11-02 00:45'],actorEmployeeId:22,reason:'Overlapping legacy interval'}),/overlap/);
+  assert.equal(client.entries.length,0);
+  assert.equal(client.audits.length,0);
   console.log('punch sequence tests: PASS');
 })().catch((err) => {
   console.error(err.stack || err.message);

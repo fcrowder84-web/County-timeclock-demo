@@ -91,19 +91,31 @@ function assertSameDayEntries(rows,day){
       throw punchError('This day contains an overnight shift. Use individual time-entry corrections; the day editor cannot safely rebuild it.');
   }
 }
-// Resolved rows are checked using instants, with the same open-row boundary as
-// the database exclusion constraint. Unresolved historical rows are conservatively
-// treated as occupying their calendar dates until their actual times are verified.
-async function findPunchOverlap(db,employeeId,excludeId,pair) {
+// Shared conservative date coverage for unresolved historical endpoints. The
+// ending date is included deliberately; no instant is guessed.
+function unresolvedPunchSQL(alias='') {
+  const p=alias?alias+'.':'';
+  return `(recurring_resolved_instant(${p}clock_in,${p}clock_in_instant) IS NULL OR
+    (${p}clock_out IS NOT NULL AND recurring_resolved_instant(${p}clock_out,${p}clock_out_instant) IS NULL))`;
+}
+function punchTouchesDatesSQL(alias,start,end) {
+  const p=alias?alias+'.':'';
+  return `(${p}clock_in::date<=${end} AND COALESCE(${p}clock_out,${p}clock_in)::date>=${start})`;
+}
+// Resolved rows use the same half-open interval as the database constraint.
+// Exclude only rows that the caller will replace under the employee lock.
+async function findPunchOverlap(db,employeeId,excludeId,pair,rebuiltIds=[]) {
   return db.query(`SELECT id FROM time_entries WHERE employee_id=$1
-    AND ($2::int IS NULL OR id<>$2) AND deleted_at IS NULL AND (
+    AND ($2::int IS NULL OR id<>$2) AND NOT(id=ANY($7::int[])) AND deleted_at IS NULL AND (
       (recurring_resolved_instant(clock_in,clock_in_instant) IS NOT NULL
        AND (clock_out IS NULL OR recurring_resolved_instant(clock_out,clock_out_instant) IS NOT NULL)
        AND recurring_resolved_instant(clock_in,clock_in_instant)<COALESCE($6::timestamptz,($3::timestamp::date+interval '1 day') AT TIME ZONE 'America/New_York')
        AND COALESCE(recurring_resolved_instant(clock_out,clock_out_instant),(clock_in::date+interval '1 day') AT TIME ZONE 'America/New_York')>$5::timestamptz)
-      OR ((recurring_resolved_instant(clock_in,clock_in_instant) IS NULL OR (clock_out IS NOT NULL AND recurring_resolved_instant(clock_out,clock_out_instant) IS NULL))
-       AND clock_in::date<=COALESCE($4::timestamp,$3::timestamp)::date
-       AND COALESCE(clock_out,clock_in)::date>=$3::timestamp::date))
-    LIMIT 1 FOR UPDATE`,[employeeId,excludeId,pair.clock_in,pair.clock_out,pair.clock_in_instant,pair.clock_out_instant]);
+      OR (${unresolvedPunchSQL()} AND ${punchTouchesDatesSQL('','$3::timestamp::date','COALESCE($4::timestamp,$3::timestamp)::date')}))
+    LIMIT 1 FOR UPDATE`,[employeeId,excludeId,pair.clock_in,pair.clock_out,pair.clock_in_instant,pair.clock_out_instant,rebuiltIds]);
 }
-module.exports={findPunchOverlap,easternWall,wallInput,parsePunchEvent,parsePunchTimestamp,retained,resolveEndpoint,resolveCorrection,requestedEvent,WALL_COLUMNS,REQUEST_COLUMNS,assertSameDayEntries};
+async function assertNoPunchOverlap(db,employeeId,excludeId,pair,rebuiltIds=[]) {
+  const overlap=await findPunchOverlap(db,employeeId,excludeId,pair,rebuiltIds);
+  if(overlap.rows.length) throw punchError('This punch would overlap another time entry or an unresolved historical timestamp. Review the affected dates first.');
+}
+module.exports={findPunchOverlap,assertNoPunchOverlap,unresolvedPunchSQL,punchTouchesDatesSQL,easternWall,wallInput,parsePunchEvent,parsePunchTimestamp,retained,resolveEndpoint,resolveCorrection,requestedEvent,WALL_COLUMNS,REQUEST_COLUMNS,assertSameDayEntries};

@@ -43,6 +43,7 @@ function options(pool){return {
         if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};
         if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
         if(q.includes('FROM time_change_requests WHERE id=$1 FOR UPDATE'))return {rows:[request]};
+        if(q.startsWith('SELECT id FROM time_entries')&&q.includes('NOT(id=ANY($7::int[]))'))return {rows:[]};
         if(q.startsWith('SELECT id FROM time_entries')&&q.includes('clock_in::date')){
           assert.match(q,/clock_in::date=\$2::timestamp::date/);
           return {rows:[]};

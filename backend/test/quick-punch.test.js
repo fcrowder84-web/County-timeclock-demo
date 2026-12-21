@@ -111,6 +111,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
         return { rows: [{ id: 19, employee_id: 7, clock_in: '2026-09-23T08:44:00-04:00', clock_out: '2026-09-23T11:45:00-04:00', status: 'closed' }] };
       }
       if (text.includes('FROM pay_period_approvals')) return { rows: [] };
+      if(text.startsWith('SELECT id FROM time_entries WHERE employee_id=$1')&&text.includes('NOT(id=ANY($7::int[]))'))return {rows:[]};
       if (text.startsWith('UPDATE time_entries SET clock_out=NULL')) return { rows: [{ id: 19 }] };
       if (text.startsWith('INSERT INTO time_entry_audit')||text.startsWith('INSERT INTO timeclock_audit_log')) return {rows:[]};
       if (text.startsWith('UPDATE time_change_requests SET status=')) return { rows: [] };
@@ -318,6 +319,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
       if (text.includes('FROM pay_period_approvals')) return { rows: [] };
       if (text.startsWith('SELECT id,clock_in,pending_clock_out')) return { rows: [] };
       if (text.includes('AS remaining_seconds') && text.includes('AS cooldown_until')) return { rows: [] };
+      if(text.startsWith('SELECT id FROM time_entries WHERE employee_id=$1')&&text.includes('NOT(id=ANY($7::int[]))'))return {rows:[]};
       if (text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status,clock_in_instant)')) throw duplicateError;
       throw new Error(`unexpected race query: ${text}`);
     },
@@ -376,6 +378,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
         clock_out:'2026-10-18T12:00:00-04:00',status:'closed',
       }]};
       if(text.includes('FROM pay_period_approvals'))return {rows:[]};
+      if(text.startsWith('SELECT id FROM time_entries WHERE employee_id=$1')&&text.includes('NOT(id=ANY($7::int[]))'))return {rows:[]};
       if(text.startsWith('UPDATE time_entries SET clock_out=NULL')){
         throw Object.assign(new Error('duplicate open day'),{code:'23505'});
       }
@@ -446,6 +449,7 @@ function compact(sql) { return String(sql).replace(/\s+/g, ' ').trim(); }
           }]};
         }
         if(text.startsWith('SELECT value FROM settings'))return {rows:[]};
+        if(text.startsWith('SELECT id FROM time_entries WHERE employee_id=$1')&&text.includes('NOT(id=ANY($7::int[]))'))return {rows:[]};
         if(text.startsWith('INSERT INTO time_entries(employee_id,clock_in,status,clock_in_instant)')){
           todayOpen={id:90,clock_in:'2026-10-18T00:01:00-04:00',pending_clock_out:null};
           return {rows:[{...todayOpen,employee_id:7,clock_out:null}]};

@@ -1,6 +1,7 @@
 'use strict';
 
 const {shiftDate}=require('./pay-period');
+const {unresolvedPunchSQL}=require('./punch-timestamps');
 const {enumerateDays}=require('./recurring-generation-plan');
 const {recurringReviewDaysByEmployee}=require('./recurring-generation-conflicts');
 
@@ -62,10 +63,9 @@ async function reviewHistoryPage(db,id,before=null){
     SELECT g.work_date,g.work_date FROM recurring_generation_days g CROSS JOIN clock c
       WHERE g.employee_id=$1 AND g.work_date<=c.last_complete
     UNION ALL
-    SELECT te.clock_in::date,te.clock_in::date FROM time_entries te CROSS JOIN clock c
+    SELECT te.clock_in::date,LEAST(COALESCE(te.clock_out,te.clock_in)::date,c.last_complete) FROM time_entries te CROSS JOIN clock c
       WHERE te.employee_id=$1 AND te.deleted_at IS NULL AND te.clock_in::date<=c.last_complete
-        AND (recurring_resolved_instant(te.clock_in,te.clock_in_instant) IS NULL OR
-          (te.clock_out IS NOT NULL AND recurring_resolved_instant(te.clock_out,te.clock_out_instant) IS NULL))
+        AND ${unresolvedPunchSQL('te')}
   ) SELECT to_char(min(first_day),'YYYY-MM-DD') AS earliest,to_char(max(last_day),'YYYY-MM-DD') AS latest
     FROM ranges WHERE first_day<=last_day`,[id])).rows[0];
   const {earliest,latest}=bounds;

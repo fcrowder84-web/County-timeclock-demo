@@ -5,7 +5,7 @@ const {invalidateApprovals}=require('../lib/payroll-approval-lock');
 const express = require('express');
 const {writePunchAudit}=require('../lib/punch-audit');
 const {writeAudit}=require('../lib/audit-log');
-const {WALL_COLUMNS}=require('../lib/punch-timestamps');
+const {WALL_COLUMNS,easternWall,retained,assertNoPunchOverlap}=require('../lib/punch-timestamps');
 const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-mutation-lock');
 const { canEditPunch, hasPayrollOverride } = require('../lib/punch-edit-authority');
 const { recordPunchMetadata, punchLocationGate } = require('../lib/punch-metadata');
@@ -335,6 +335,10 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
           await client.query('ROLLBACK');
           return res.status(409).json({ error: 'This entry does not have a clock-out punch to void.' });
         }
+        const ci=retained(entry,'clock_in');
+        await assertNoPunchOverlap(client,entry.employee_id,entry.id,{
+          clock_in:ci.timestamp,clock_out:null,clock_in_instant:ci.instant,clock_out_instant:null,
+        });
         punchMutation = await client.query(
           `UPDATE time_entries
               SET clock_out=NULL,clock_out_instant=NULL,status='open'
@@ -498,6 +502,9 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
         return cooldownResponse(res, finalCooldown);
       }
 
+      await assertNoPunchOverlap(client,req.user.id,null,{
+        clock_in:easternWall(new Date(punchAt)),clock_out:null,clock_in_instant:punchAt,clock_out_instant:null,
+      });
       const result = await client.query(
         `INSERT INTO time_entries(employee_id,clock_in,status,clock_in_instant) VALUES($1,$2::timestamptz AT TIME ZONE 'America/New_York','open',$2::timestamptz) RETURNING *`,
         [req.user.id,punchAt],
@@ -571,10 +578,15 @@ function createQuickPunchRouter({ requireUser, requireAnyPermission, pool, audit
         `UPDATE time_entries SET clock_out=$3::timestamptz AT TIME ZONE 'America/New_York',status='closed',clock_out_instant=$3::timestamptz
           WHERE id=$1 AND employee_id=$2 AND deleted_at IS NULL
             AND clock_out IS NULL AND pending_clock_out IS NULL
-            AND clock_in::date=($3::timestamptz AT TIME ZONE 'America/New_York')::date RETURNING *`,
+            AND clock_in::date=($3::timestamptz AT TIME ZONE 'America/New_York')::date RETURNING *,to_char(clock_in,'YYYY-MM-DD HH24:MI:SS.MS') AS clock_in_wall`,
         [openEntry.id, req.user.id,punchAt],
       );
       if (!result.rows.length){await client.query('ROLLBACK');return res.status(400).json({ error: 'You are not currently clocked in' });}
+      const ci=retained(result.rows[0],'clock_in');
+      await assertNoPunchOverlap(client,req.user.id,openEntry.id,{
+        clock_in:ci.timestamp,clock_out:easternWall(new Date(punchAt)),clock_in_instant:ci.instant,clock_out_instant:punchAt,
+      });
+      delete result.rows[0].clock_in_wall; // keep existing mobile response fields
       await client.query('COMMIT');
       client.release();client=null;
       const metadata = await captureMetadata(req, result.rows[0].id, 'clock_out');
