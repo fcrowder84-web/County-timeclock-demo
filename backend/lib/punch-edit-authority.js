@@ -22,7 +22,7 @@ async function canEditPunch(db,user,employeeId,action='edit'){
               SELECT 1 FROM supervisor_employee_assignments sea
                WHERE sea.employee_id=target.id
                  AND sea.supervisor_employee_id=$2
-                 AND sea.active=TRUE
+                 AND sea.active=TRUE AND sea.department_id=target.department_id
             ) AS is_assigned,
             EXISTS (
               SELECT 1 FROM department_heads dh
@@ -52,7 +52,7 @@ async function canEditPunch(db,user,employeeId,action='edit'){
   // never implicitly gets self edit authority.
   if(role==='employee') return false;
   if(role==='supervisor'){
-    return Number(user.id)!==Number(employeeId)&&target.is_assigned;
+    return Number(user.id)!==Number(employeeId)&&sameDepartment&&target.is_assigned;
   }
 
   return false;

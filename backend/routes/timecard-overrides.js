@@ -1,9 +1,11 @@
 'use strict';
+const {writeAudit}=require('../lib/audit-log');
 
 const { loadExtraHoursSummary } = require('../lib/timecard-extra-approval');
+const {assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 
 function installTimecardOverrides(router, {
-  requireUser, requireAnyPermission, pool, audit, canAccessEmployee, getRequestedPayPeriod,
+  requireUser, requireAnyPermission, pool, audit, canAccessEmployee, getRequestedPayPeriod, recurringReviewCheck=null,
 }) {
   router.post('/supervisor/weekly-cap-extra', requireUser, requireAnyPermission('approve_timecard'), async(req,res) => {
     let client;
@@ -21,7 +23,8 @@ function installTimecardOverrides(router, {
       const period = await getRequestedPayPeriod(req);
       client = await pool.connect();
       await client.query('BEGIN');
-      await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE',[employeeId]);
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
+        if(!await canAccessEmployee(req.user,employeeId,['approve_timecard'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
       const approval = await client.query(
         `SELECT status,supervisor_approved_at,payroll_finalized_at FROM pay_period_approvals
           WHERE employee_id=$1 AND pay_period_start=$2::date AND pay_period_end=$3::date
@@ -84,7 +87,8 @@ function installTimecardOverrides(router, {
       const period=await getRequestedPayPeriod(req);
       client=await pool.connect();
       await client.query('BEGIN');
-      await client.query('SELECT id FROM employees WHERE id=$1 FOR UPDATE',[employeeId]);
+      await client.query('SELECT id FROM employees WHERE id=$1 FOR NO KEY UPDATE',[employeeId]);
+        if(!await canAccessEmployee(req.user,employeeId,['approve_timecard'],client,{lockActor:true}))throw Object.assign(new Error('Employee scope changed; refresh and retry'),{statusCode:403});
       const existing=await client.query(
         `SELECT * FROM pay_period_approvals WHERE employee_id=$1
           AND pay_period_start=$2::date AND pay_period_end=$3::date
@@ -114,6 +118,7 @@ function installTimecardOverrides(router, {
         await client.query('ROLLBACK');
         return res.status(409).json({error:'Resolve open punches and pending leave, punch and lunch requests before approval'});
       }
+      await assertRecurringReadyForSignoff(recurringReviewCheck,client,employeeId,period);
       const {summary}=await loadExtraHoursSummary(client,employeeId,period);
       if (summary.period.cap_extra_invalid) {
         await client.query('ROLLBACK');
@@ -129,11 +134,7 @@ function installTimecardOverrides(router, {
          VALUES($1,$2,$3,NOW(),$4,$5,'supervisor_approved')`,
         [employeeId,period.pay_period_start,period.pay_period_end,req.user.id,reason],
       );
-      await client.query(
-        `INSERT INTO timeclock_audit_log(actor_employee_id,action,target_type,target_id,details)
-         VALUES($1,'override_employee_timecard_signoff','employee',$2,$3)`,
-        [req.user.id,String(employeeId),JSON.stringify({...period,reason})],
-      );
+      await writeAudit(client,req.user.id,'override_employee_timecard_signoff','employee',employeeId,{...period,reason});
       await client.query('COMMIT');
       return res.json({message:'Supervisor approved timecard without employee signature'});
     } catch(err) {

@@ -155,11 +155,8 @@
                     if (!singlePunch) return originalApproveRequest(requestId);
 
                     const note = global.prompt('Supervisor note (optional):') || '';
-                    const response = await global.apiFetch('/api/supervisor/approve-single-punch', {
-                        method: 'POST',
-                        body: JSON.stringify({ request_id: Number(requestId), supervisor_note: note }),
-                    });
-                    const data = await response.json();
+                    const data = await global.PunchUI.approveSingle(global.apiFetch,'/api/supervisor/approve-single-punch',{request_id:Number(requestId),supervisor_note:note},global.prompt);
+                    if(!data)return;
                     global.showMessage(data.message || data.error, !!data.error);
                     global.loadDashboard();
                 } catch (err) {

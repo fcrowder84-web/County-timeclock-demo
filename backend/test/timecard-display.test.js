@@ -23,6 +23,14 @@ const helpers = vm.runInNewContext(
   },
 );
 
+const roundDailyHours = vm.runInNewContext(
+  base.slice(base.indexOf('function roundDailyHours('),base.indexOf('function updateUrl('))+';roundDailyHours',
+  { num: value => Number(value || 0) },
+);
+for (const [minutes, expected] of [[485,8],[486,8],[487,8],[487.9,8],[488,8.25]]) {
+  assert.strictEqual(roundDailyHours(minutes/60),expected);
+}
+
 const dates = Array.from({ length: 14 }, (_, offset) => `2026-10-${String(5 + offset).padStart(2, '0')}`);
 const entries = [8, 8, 8, 8, 10].map((hours_worked, offset) => ({ entry_date_iso: dates[offset], hours_worked }));
 const uncapped = summarizeTimecard({ payPeriodStart: dates[0], entries });

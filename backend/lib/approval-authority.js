@@ -33,11 +33,11 @@ async function getApprovalAuthority(pool,user,employeeId){
   );
 
   let isAssignedSupervisor=false;
-  if(role==='supervisor'&&!user?.is_department_head&&!isSelf){
+  if(role==='supervisor'&&!user?.is_department_head&&!isSelf&&sameDepartment){
     const assigned=await pool.query(
       `SELECT 1 FROM supervisor_employee_assignments
-        WHERE supervisor_employee_id=$1 AND employee_id=$2 AND active=TRUE LIMIT 1`,
-      [user.id,employeeId],
+        WHERE supervisor_employee_id=$1 AND employee_id=$2 AND active=TRUE AND department_id=$3 LIMIT 1`,
+      [user.id,employeeId,departmentId],
     );
     isAssignedSupervisor=assigned.rows.length>0;
   }

@@ -21,7 +21,11 @@ assert.strictEqual(leaveExtra.weeks[0].max_cap_extra_hours,0);
 assert.strictEqual(leaveExtra.weeks[0].cap_extra_invalid,true);
 
 assert.strictEqual(roundDailyMinutes(485), 480);
-assert.strictEqual(roundDailyMinutes(486), 495);
+assert.strictEqual(roundDailyMinutes(486), 480);
+assert.strictEqual(roundDailyMinutes(487), 480);
+assert.strictEqual(roundDailyMinutes(487.999), 480);
+assert.strictEqual(roundDailyMinutes(488), 495);
+assert.strictEqual(roundDailyMinutes(479.999), 480);
 
 const leaveCannotCreateOt = summarizeTimecard({
   payPeriodStart: '2026-08-10',

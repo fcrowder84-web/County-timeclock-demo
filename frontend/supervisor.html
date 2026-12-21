@@ -318,6 +318,8 @@
 
         <div id="summaryBox"></div>
 
+        <div id="leaveRequestsBox"></div>
+
         <div id="requestsBox"></div>
 
     </div>
@@ -342,7 +344,8 @@
 
     </div>
 
-    <script src="/timecard-summary-ui.js"></script>
+    <script src="/punch-ui.js?v=20261217-1"></script>
+    <script src="/timecard-summary-ui.js?v=20261217-1"></script>
     <script src="/safe-html.js"></script>
     <script>
 
@@ -621,7 +624,7 @@
                 "view_payroll_records"
             ]);
             if (canViewSummary) loadSummary();
-            else document.getElementById("summaryBox").innerHTML = "";
+            else { document.getElementById("summaryBox").innerHTML = ""; document.getElementById("leaveRequestsBox").innerHTML = ""; }
 
             if (hasPermission("approve_punch_correction")) loadRequests();
             else document.getElementById("requestsBox").innerHTML = "";
@@ -656,7 +659,12 @@
             };
         }
 
+        let summaryRequestId=0;
         async function loadSummary() {
+            const requestId=++summaryRequestId;
+            document.getElementById("leaveRequestsBox").textContent="Loading pending time off requests…";
+            document.getElementById("summaryBox").textContent="Loading pay period…";
+            try {
 
             const response =
                 await apiFetch(
@@ -666,6 +674,13 @@
             const data =
                 await response.json();
 
+            if(requestId!==summaryRequestId)return;
+            if (!response.ok || !Array.isArray(data.employees)) {
+                document.getElementById("leaveRequestsBox").textContent = "Unable to load time off requests.";
+                document.getElementById("summaryBox").textContent = "Unable to load pay period.";
+                return;
+            }
+            renderLeaveRequests(data.employees);
             let html = `
                 <div class="card">
 
@@ -696,7 +711,6 @@
                                 <th>Employee</th>
                                 <th>Department</th>
                                 <th>Status</th>
-                                <th>Pending Leave</th>
                                 <th>Payable Hours</th>
                                 <th>Actions</th>
                             </tr>
@@ -726,27 +740,6 @@
                             <span class="status-pill ${status.className}">
                                 ${status.text}
                             </span>
-                        </td>
-
-                        <td>
-                            ${Number(row.pending_leave_count || 0) > 0
-                                ? (row.pending_leave_entries || []).map(entry => {
-                                    const leaveType = String(entry.leave_type || "")
-                                        .replaceAll("_", " ")
-                                        .replace(/\b\w/g, letter => letter.toUpperCase());
-                                    const reviewingOwnLeave = Number(row.id) === Number(currentUser?.id);
-                                    const canReviewLeave = reviewingOwnLeave
-                                        ? hasPermission("approve_own_leave")
-                                        : hasPermission("approve_leave");
-                                    return `<div class="leave-row" style="margin-bottom:6px">
-                                        <span class="leave-badge">${esc(leaveType)} · ${Number(entry.hours || 0).toFixed(2)}h</span>
-                                        ${canReviewLeave
-                                            ? `<button class="btn-approve" style="margin-left:6px" onclick="reviewLeave(${entry.id}, 'approved')">Approve</button>
-                                               <button class="btn-return" onclick="reviewLeave(${entry.id}, 'denied')">Deny</button>`
-                                            : ""}
-                                    </div>`;
-                                }).join("")
-                                : "-"}
                         </td>
 
                         <td style="${Number(row.payable_hours || 0) > 80 ? 'background:#fee2e2;color:#991b1b;font-weight:700;border:2px solid #ef4444;' : ''}">
@@ -791,6 +784,29 @@
 
             document.getElementById("summaryBox")
                 .innerHTML = html;
+            } catch (err) {
+                if(requestId!==summaryRequestId)return;
+                document.getElementById("leaveRequestsBox").textContent="Unable to load time off requests. Refresh to retry.";
+                document.getElementById("summaryBox").textContent="Unable to load pay period.";
+            }
+        }
+
+        function renderLeaveRequests(employees) {
+            const pending = employees.flatMap(row => (row.pending_leave_entries || []).map(entry => ({row, entry})))
+                .sort((a,b) => String(a.entry.leave_date).localeCompare(String(b.entry.leave_date)) || Number(a.entry.id)-Number(b.entry.id));
+            const rows = pending.map(({row,entry}) => {
+                const leaveType=String(entry.leave_type||"").replaceAll("_"," ").replace(/\b\w/g,letter=>letter.toUpperCase());
+                const canReviewLeave=Number(row.id)===Number(currentUser?.id)
+                    ? hasPermission("approve_own_leave") : hasPermission("approve_leave");
+                return `<tr><td>${esc(row.first_name)} ${esc(row.last_name)}</td>
+                    <td>${esc(entry.leave_date)}</td><td>${esc(leaveType)}</td>
+                    <td>${Number(entry.hours||0).toFixed(2)}</td><td>${esc(entry.note||"-")}</td>
+                    <td>${canReviewLeave?`<button class="btn-approve" onclick="reviewLeave(${Number(entry.id)}, 'approved')">Approve</button>
+                    <button class="btn-return" onclick="reviewLeave(${Number(entry.id)}, 'denied')">Deny</button>`:"-"}</td></tr>`;
+            }).join("");
+            document.getElementById("leaveRequestsBox").innerHTML=`<div class="card">
+                <h2>Pending Time Off Requests (${pending.length})</h2>
+                ${pending.length?`<table><thead><tr><th>Employee</th><th>Date</th><th>Type</th><th>Hours</th><th>Note</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table>`:"<p>No pending time off requests for this pay period.</p>"}</div>`;
         }
 
         async function loadRequests() {
@@ -990,10 +1006,14 @@
                     throw new Error(data.error || `Unable to ${action} leave`);
                 }
                 showMessage(data.message || `Leave ${status}`);
-                if (selectedEmployeeId) {
-                    await viewTimecard(selectedEmployeeId);
+                // The queue is independent of the optional timecard panel.
+                // A failed panel refresh must not preserve the reviewed request.
+                const refreshes = [loadSummary()];
+                if (selectedEmployeeId) refreshes.push(viewTimecard(selectedEmployeeId));
+                const results = await Promise.allSettled(refreshes);
+                if (results.some(result => result.status === "rejected")) {
+                    showMessage("Leave reviewed, but a display refresh failed. Reload the page to retry.", true);
                 }
-                await loadSummary();
             } catch (err) {
                 if (err.message !== "Login required") showMessage(err.message, true);
             }
@@ -1192,9 +1212,9 @@
                                 onclick="editEntry(
                                     ${entry.id},
                                     '${entry.entry_date_iso}',
-                                    '${entry.clock_in_time_24}',
+                                    '${PunchUI.prefill(entry.clock_in,entry.clock_in_edit_time||entry.clock_in_time_24)}',
                                     '${entry.clock_out_date_iso || entry.entry_date_iso}',
-                                    '${entry.clock_out_time_24 || ""}'
+                                    '${PunchUI.prefill(entry.clock_out,entry.clock_out_edit_time||entry.clock_out_time_24)}'
                                 )">
                                 Edit
                             </button>` : ""}
@@ -1331,81 +1351,14 @@
                 .style.display = "flex";
         }
 
-        async function editEntry(
-            entryId,
-            clockInDate,
-            clockInTime,
-            clockOutDate,
-            clockOutTime
-        ) {
-
-            const newClockInDate =
-                prompt(
-                    "Clock In Date",
-                    clockInDate
-                );
-
-            if (!newClockInDate) return;
-
-            const newClockInTime =
-                prompt(
-                    "Clock In Time (24hr)",
-                    clockInTime
-                );
-
-            if (!newClockInTime) return;
-
-            const newClockOutDate =
-                prompt(
-                    "Clock Out Date",
-                    clockOutDate || ""
-                );
-
-            const newClockOutTime =
-                prompt(
-                    "Clock Out Time (24hr)",
-                    clockOutTime || ""
-                );
-
-            const reason =
-                prompt(
-                    "Reason for edit:"
-                );
-
-            if (!reason) return;
-
-            let newClockOut = null;
-
-            if (
-                newClockOutDate &&
-                newClockOutTime
-            ) {
-                newClockOut =
-                    `${newClockOutDate} ${newClockOutTime}:00`;
-            }
-
-            const response =
-                await apiFetch(
-                    `${apiBase}/supervisor/edit-time-entry`,
-                    {
-                        method: "POST",
-                        body: JSON.stringify({
-                            time_entry_id: entryId,
-                            new_clock_in:
-                                `${newClockInDate} ${newClockInTime}:00`,
-                            new_clock_out: newClockOut,
-                            reason
-                        })
-                    }
-                );
-
-            const data =
-                await response.json();
-
-            showMessage(
-                data.message || data.error,
-                !!data.error
-            );
+        async function editEntry(entryId, clockInDate, clockInTime, clockOutDate, clockOutTime) {
+            try {
+                const body = PunchUI.promptEdit(prompt,entryId,clockInDate,clockInTime,clockOutDate,clockOutTime,"Reason for edit:");
+                if (!body) return;
+                const response = await apiFetch(`${apiBase}/supervisor/edit-time-entry`,{method:"POST",body:JSON.stringify(body)});
+                const data = await response.json();
+                showMessage(data.message || data.error, !!data.error);
+            } catch (err) { showMessage(err.message,true); }
         }
 
         async function viewAudit(entryId) {
@@ -1467,18 +1420,18 @@
 
                             <td>
                                 In:
-                                ${item.old_clock_in_display || "-"}
+                                ${esc(PunchUI.auditLabel(item.old_clock_in_display,item.old_clock_in_instant))}
                                 <br>
                                 Out:
-                                ${item.old_clock_out_display || "-"}
+                                ${esc(PunchUI.auditLabel(item.old_clock_out_display,item.old_clock_out_instant))}
                             </td>
 
                             <td>
                                 In:
-                                ${item.new_clock_in_display || "-"}
+                                ${esc(PunchUI.auditLabel(item.new_clock_in_display,item.new_clock_in_instant))}
                                 <br>
                                 Out:
-                                ${item.new_clock_out_display || "-"}
+                                ${esc(PunchUI.auditLabel(item.new_clock_out_display,item.new_clock_out_instant))}
                             </td>
 
                             <td>
@@ -1803,10 +1756,10 @@
                 card.dataset.collapsibleReady = "true";
                 card.classList.add("collapsible");
 
-                const sectionName = heading.textContent.trim();
+                const sectionName = heading.textContent.trim().replace(/^Pending Time Off Requests \(\d+\)$/, "Pending Time Off Requests");
                 const expandedByDefault = new Set([
                     "Clock Actions", "Selected Pay Period",
-                    "Pending Change Requests", "Leave", "Change Requests"
+                    "Pending Change Requests", "Pending Time Off Requests", "Leave", "Change Requests"
                 ]);
                 const collapsedByDefault =
                     sectionName === "Pay Period"

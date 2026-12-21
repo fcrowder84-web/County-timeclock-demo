@@ -15,11 +15,11 @@ function setup({ cap = 35, approval = null, openPunch = false, allowed = true } 
   const client = {
     async query(sql, args) {
       if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql)) return { rows: [] };
-      if (sql.includes('FROM employees WHERE id=$1 FOR UPDATE')) return { rows: [{ id: 2 }] };
+      if (sql.includes('FROM employees WHERE id=$1 FOR NO KEY UPDATE')) return { rows: [{ id: 2 }] };
       if (sql.includes('SELECT weekly_hours_cap FROM employees')) return { rows: [{ weekly_hours_cap: cap }] };
       if (sql.includes('FROM pay_period_approvals')) return { rows: approval ? [approval] : [] };
       if (sql.includes('FROM time_entries') && sql.includes('clock_out IS NULL')) return { rows: openPunch ? [{ id: 1 }] : [] };
-      if (sql.includes('SELECT clock_in,clock_out FROM time_entries')) return { rows: worked };
+      if (sql.includes('SELECT recurring_resolved_instant(clock_in,clock_in_instant)')) return { rows: worked };
       if (sql.includes('FROM leave_entries')) return { rows: [] };
       if (sql.includes('FROM time_change_requests')) return { rows: [] };
       if (sql.includes('FROM forced_lunch_waiver_requests')) return { rows: [] };
@@ -75,7 +75,7 @@ function setup({ cap = 35, approval = null, openPunch = false, allowed = true } 
   assert.strictEqual(result.statusCode, 400);
   result = await app.call('/supervisor/override-employee-signoff', { employee_id: 2, reason: 'Employee unavailable' });
   assert.strictEqual(result.statusCode, 200);
-  assert(app.writes.some(write => write.sql.includes('timeclock_audit_log') && write.args[2].includes('Employee unavailable')));
+  assert(app.writes.some(write => write.sql.includes('timeclock_audit_log') && write.args[4].includes('Employee unavailable')));
 
   app = setup({ openPunch: true });
   result = await app.call('/supervisor/override-employee-signoff', { employee_id: 2, reason: 'Employee unavailable' });

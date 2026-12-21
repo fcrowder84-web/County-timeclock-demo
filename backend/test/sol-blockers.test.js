@@ -106,10 +106,13 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql,args){
         const q=compact(sql);queries.push(q);
         if(['BEGIN','COMMIT','ROLLBACK'].includes(q)) return {rows:[]};
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
         if(q.includes('FROM pay_period_approvals')&&q.includes('LIMIT 1')) return {rows:[finalized]};
         if(q.includes('FROM pay_period_approvals ppa')) return {rows:[finalized]};
-        if(q.includes('FROM time_entries')&&q.includes('clock_in < COALESCE')) return {rows:[]};
+        if(q.includes('FROM time_entries')&&q.includes('recurring_resolved_instant(clock_in,clock_in_instant)<COALESCE')) return {rows:[]};
         if(q.startsWith('INSERT INTO time_entries')) return {rows:[{id:90,employee_id:8,clock_in:args[1],clock_out:args[2]}]};
+        if (q.startsWith('INSERT INTO time_entry_audit')) return {rows:[]};
+        if (q.startsWith('INSERT INTO timeclock_audit_log')) return { rows: [] };
         if(q.startsWith('UPDATE pay_period_approvals')) return {rows:[{id:41}]};
         throw new Error('unexpected legacy add query: '+q);
       },
@@ -145,7 +148,8 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql){
         const q=compact(sql);
         if(['BEGIN','ROLLBACK'].includes(q)) return {rows:[]};
-        if(q.startsWith('SELECT * FROM time_change_requests')) return {rows:[{
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
+        if(q.includes('FROM time_change_requests WHERE id=$1')) return {rows:[{
           id:7,employee_id:8,time_entry_id:null,status:'pending',
           requested_clock_in:'2026-09-15 08:00:00',
           requested_clock_out:'2026-09-15 17:00:00',
@@ -191,7 +195,8 @@ function compact(sql){return String(sql).replace(/\s+/g,' ').trim();}
       async query(sql){
         const q=compact(sql);
         if(['BEGIN','ROLLBACK'].includes(q)) return {rows:[]};
-        if(q.startsWith('SELECT * FROM time_change_requests')) return {rows:[{
+        if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:7}]};
+        if(q.includes('FROM time_change_requests WHERE id=$1')) return {rows:[{
           id:9,employee_id:8,time_entry_id:null,status:'pending',
           requested_clock_in:'2026-09-15 08:00:00',requested_clock_out:null,
           employee_reason:'Missed in',

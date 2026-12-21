@@ -1,0 +1,11 @@
+'use strict';
+const assert=require('assert');
+const {validateSchedule,plannedMinutes}=require('../lib/recurring-schedules');
+const today='2026-12-15';
+const sample={state:'active',effective_date:'2026-12-16',end_date:null,days:[5,1,2,3,4],clock_in:'08:00',clock_out:'17:00',lunch_minutes:60};
+const valid=validateSchedule(sample,today);
+assert.deepStrictEqual(valid.days,[1,2,3,4,5]);
+assert.deepStrictEqual(plannedMinutes(valid),{daily:480,weekly:2400,biweekly:4800});
+for(const patch of [{effective_date:today},{effective_date:'2027-02-30'},{end_date:'2026-12-15'},{days:[1,1]},{days:[0]},{days:[]},{clock_out:'07:00'},{clock_in:'24:00'},{lunch_minutes:540},{lunch_minutes:'60'},{state:'deleted'}])assert.throws(()=>validateSchedule({...sample,...patch},today),e=>e.statusCode===400);
+for(const state of ['suspended','removed'])assert.strictEqual(validateSchedule({...sample,state},today).state,state);
+console.log('recurring schedule validation tests: PASS');
