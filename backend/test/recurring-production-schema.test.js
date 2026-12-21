@@ -1084,6 +1084,7 @@ async function main(){
       const id=1401,day='2026-11-02',nextPeriod={pay_period_start:day,pay_period_end:'2026-11-15'};
       const options={...shared,getRequestedPayPeriod:async()=>nextPeriod,canAccessEmployee:async(_u,eid)=>Number(eid)===id};
       await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1401,'Fixture','Overnight overlap',10);
+        INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(1401,'2026-10-19',NULL,'fixture');
         INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES(1401,'2026-11-01 01:30','2026-11-02 00:45','closed')`);
       const employee=createEmployeeRouter(options);
       const requests=[];
@@ -1129,6 +1130,7 @@ async function main(){
     {
       const id=1402;
       await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1402,'Fixture','Chronological DST',10);
+        INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(1402,'2026-10-19',NULL,'fixture');
         INSERT INTO time_entries(employee_id,clock_in,clock_out,clock_in_instant,clock_out_instant,status) VALUES
           (1402,'2026-11-01 01:45','2026-11-01 01:05','2026-11-01 05:45Z','2026-11-01 06:05Z','closed'),
           (1402,'2026-11-01 01:15','2026-11-01 01:30','2026-11-01 06:15Z','2026-11-01 06:30Z','closed')`);
@@ -1146,7 +1148,7 @@ async function main(){
     // Staff removal must not change an interval covered by another pending request.
     {
       const id=1403;
-      await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1403,'Fixture','Pending reconstruction',10)");
+      await owner.query("INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1403,'Fixture','Pending reconstruction',10); INSERT INTO weekly_hours_cap_history(employee_id,effective_date,weekly_hours_cap,source) VALUES(1403,'2026-10-19',NULL,'fixture')");
       const {rows:entries}=await owner.query(`INSERT INTO time_entries(employee_id,clock_in,clock_out,status) VALUES
         (1403,'2026-10-27 08:00','2026-10-27 12:00','closed'),
         (1403,'2026-10-27 13:00','2026-10-27 17:00','closed') RETURNING id`);
