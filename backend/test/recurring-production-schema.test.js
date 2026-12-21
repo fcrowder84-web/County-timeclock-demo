@@ -714,7 +714,7 @@ async function main(){
     // Real PostgreSQL directory lock behavior with one app pool connection.
     // Hold the directory advisory lock (SSO) and a target employee row (batch).
     const syncOne=new Pool({connectionString:appUrl.toString(),options:'-c timezone=America/New_York',max:1,connectionTimeoutMillis:1500});
-    const syncSource=read('backend/server.js').split('const APPLICATION_ROLES=')[1].split("app.post('/admin/sync-portal-directory'")[0];
+    const syncSource=read('backend/server.js').split('const APPLICATION_ROLES=')[1].split("let payrollStartupReady=")[0];
     const portalId='00000000-0000-4000-8000-000000000008';
     try{
       await owner.query("UPDATE employees SET auth_source='portal',portal_user_id=$1 WHERE id=8",[portalId]);
