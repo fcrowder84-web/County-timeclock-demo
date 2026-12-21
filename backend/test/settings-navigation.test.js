@@ -33,4 +33,21 @@ assert(!container.innerHTML.includes('reviewLeave(11,'));
 assert(container.innerHTML.includes('&lt;test'));
 context.renderLeaveRequests([]);assert(container.innerHTML.includes('No pending time off requests'));
 assert(settings.includes('id="holidayCard" class="card" hidden'));
-console.log('settings navigation tests: PASS');
+(async()=>{
+  let queueRefreshes=0,detailRefreshes=0;
+  const messages=[];
+  const reviewContext={apiBase:'/api',selectedEmployeeId:2,confirm:()=>true,
+    apiFetch:async()=>({ok:true,json:async()=>({message:'Leave approved'})}),
+    loadSummary:async()=>{queueRefreshes++;},
+    viewTimecard:async()=>{detailRefreshes++;throw new Error('Detail refresh failed');},
+    showMessage:(message,error)=>messages.push({message,error})};
+  vm.runInNewContext(supervisor.slice(supervisor.indexOf('        async function reviewLeave('),supervisor.indexOf('        async function approveTimecard(')),reviewContext);
+  await reviewContext.reviewLeave(22,'approved');
+  assert.equal(queueRefreshes,1,'Queue refresh must run despite a failed detail panel refresh');
+  assert.equal(detailRefreshes,1);
+  assert(messages.some(m=>m.error&&m.message.includes('Leave reviewed')));
+  reviewContext.apiFetch=async()=>({ok:false,json:async()=>({error:'Already reviewed'})});
+  await reviewContext.reviewLeave(22,'approved');
+  assert.equal(queueRefreshes,1,'Failed review must not be reported as successful');
+  console.log('settings navigation tests: PASS');
+})().catch(err=>{console.error(err);process.exitCode=1;});

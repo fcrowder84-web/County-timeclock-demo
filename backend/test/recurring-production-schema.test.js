@@ -1296,10 +1296,81 @@ async function main(){
       }finally{await holder.query('ROLLBACK');holder.release();}
       assert.equal((await remove('2099-01-02')).statusCode,200);
       assert.deepEqual(await loadHolidayCalendar(app,2099),{confirmed:false,holidays:[calendar.holidays[0]]});
+      // Reverting a holiday must not resurrect an invalidated coverage decision.
+      // This also verifies unrelated dates, confirmation, and failed writes
+      // do not invalidate an otherwise unchanged acknowledgment.
+      const id=1501, changed='2099-01-03', untouched='2099-01-04';
+      const future={pay_period_start:changed,pay_period_end:'2099-01-16'};
+      await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id) VALUES(1501,'Holiday','Coverage',10);
+        INSERT INTO recurring_schedule_revisions(employee_id,actor_employee_id,state,effective_date,end_date,days,clock_in,clock_out,lunch_minutes)
+        VALUES(1501,1,'active','2099-01-03','2099-01-04',ARRAY[1,2,3,4,5,6,7]::smallint[],'08:00','16:00',0)`);
+      const coverage=()=>loadCoverageRows(app,[id],future);
+      const ack=async (date,token)=>{
+        const r=makeRes();
+        await route(scheduleRouter,'post','/admin/recurring-schedules/:employeeId/acknowledge')(
+          {user:admin,params:{employeeId:String(id)},body:{work_date:date,reason:'Synthetic unpaid scheduled day',facts_token:token}},r);
+        return r;
+      };
+      for(const row of await coverage())assert.equal((await ack(row.work_date,row.facts_token)).statusCode,201);
+      const initial=await coverage();
+      assert.equal(initial.length,2);
+      assert(initial.every(row=>row.acknowledged));
+      const historyBefore=(await loadCoverageRows(app,[9],dayPeriod))[0].facts_token;
+      await owner.query('REVOKE INSERT ON timeclock_audit_log FROM timeclock_app');
+      try{
+        assert.equal((await add(changed)).statusCode,500);
+        assert.deepEqual((await coverage()).map(row=>row.facts_token),initial.map(row=>row.facts_token));
+      }finally{await owner.query('GRANT INSERT ON timeclock_audit_log TO timeclock_app');}
+      assert.equal((await add(changed)).statusCode,200);
+      let rows=await coverage();
+      assert.equal(rows[0].fixed_holiday,true);
+      assert.equal(rows[0].facts.holiday_revision,1);
+      assert.equal(rows[0].acknowledged,false);
+      assert.equal(rows[1].work_date,untouched);
+      assert.equal(rows[1].facts_token,initial[1].facts_token);
+      assert.equal(rows[1].acknowledged,true);
+      assert.equal((await remove(changed)).statusCode,200);
+      rows=await coverage();
+      assert.equal(rows[0].fixed_holiday,false);
+      assert.equal(rows[0].facts.holiday_revision,2);
+      assert.notEqual(rows[0].facts_token,initial[0].facts_token);
+      assert.equal(rows[0].acknowledged,false);
+      assert.equal(rows[1].facts_token,initial[1].facts_token);
+      assert.equal(rows[1].acknowledged,true);
+      assert.equal((await loadCoverageRows(app,[9],dayPeriod))[0].facts_token,historyBefore);
+      assert.equal((await confirm((await loadHolidayCalendar(app,2099)).holidays)).statusCode,200);
+      assert.deepEqual((await coverage()).map(row=>row.facts_token),rows.map(row=>row.facts_token));
+      const employeeRouter=createEmployeeRouter({...shared,getRequestedPayPeriod:async()=>future});
+      const submit=async()=>{const r=makeRes();await route(employeeRouter,'post','/submit-timecard')({user:{id}},r);return r;};
+      assert.equal((await submit()).statusCode,409);
+      assert.equal((await ack(changed,initial[0].facts_token)).statusCode,409);
+      assert.equal((await ack(changed,rows[0].facts_token)).statusCode,201);
+      assert.equal((await submit()).statusCode,200);
       const leaveRouter=createLeaveRouter(shared);
       const lookup=makeRes();
       await route(leaveRouter,'get','/leave/holiday-calendar')({user:{id:3},query:{year:'2099'}},lookup);
       assert.deepEqual(lookup.body.fixed_holidays,[calendar.holidays[0]]);
+    }
+    // An inactive person with only pending leave must still be visible to
+    // their authorized supervisor, never to an out-of-scope supervisor.
+    {
+      await owner.query(`INSERT INTO employees(id,first_name,last_name,department_id,active,is_active) VALUES
+        (1502,'Inactive','Pending',10,false,false),(1503,'Inactive','OutsidePeriod',10,false,false),
+        (1504,'Inactive','OutOfScope',10,false,false),(1505,'Active','Pending',10,true,true);
+        INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id) VALUES
+        (1502,'2099-02-02','sick',16,'pending',1),(1503,'2099-03-01','sick',16,'pending',1),
+        (1504,'2099-02-02','sick',16,'pending',1),(1505,'2099-02-02','vacation',32,'pending',1)`);
+      const scoped=createSupervisorRouter({...shared,
+        getRequestedPayPeriod:async()=>({pay_period_start:'2099-02-01',pay_period_end:'2099-02-14'}),
+        canAccessEmployee:async(_user,id)=>[1502,1503,1505].includes(Number(id))});
+      const res=makeRes();
+      await route(scoped,'get','/supervisor/pay-period-status')({user:{id:1}},res);
+      assert.equal(res.statusCode,200,JSON.stringify(res.body));
+      assert.deepEqual(res.body.employees.map(row=>Number(row.id)).sort(),[1502,1505]);
+      const inactive=res.body.employees.find(row=>Number(row.id)===1502);
+      assert.equal(inactive.pending_leave_count,1);
+      assert.equal(inactive.pending_leave_entries[0].leave_type,'sick');
+      assert.equal(Number(inactive.pending_leave_entries[0].hours),4);
     }
     console.log('Recurring generation repository-schema integration tests: PASS');
   }finally{if(liveApp)await liveApp.end();if(app)await app.end();await owner.end();}

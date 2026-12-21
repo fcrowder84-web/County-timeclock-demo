@@ -1006,10 +1006,14 @@
                     throw new Error(data.error || `Unable to ${action} leave`);
                 }
                 showMessage(data.message || `Leave ${status}`);
-                if (selectedEmployeeId) {
-                    await viewTimecard(selectedEmployeeId);
+                // The queue is independent of the optional timecard panel.
+                // A failed panel refresh must not preserve the reviewed request.
+                const refreshes = [loadSummary()];
+                if (selectedEmployeeId) refreshes.push(viewTimecard(selectedEmployeeId));
+                const results = await Promise.allSettled(refreshes);
+                if (results.some(result => result.status === "rejected")) {
+                    showMessage("Leave reviewed, but a display refresh failed. Reload the page to retry.", true);
                 }
-                await loadSummary();
             } catch (err) {
                 if (err.message !== "Login required") showMessage(err.message, true);
             }

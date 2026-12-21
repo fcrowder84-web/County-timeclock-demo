@@ -75,35 +75,50 @@ function holidayKey(year){return 'county_paid_holidays_'+validYear(year);}
 async function lockHolidayYear(db,year,shared=false){
   await db.query('SELECT pg_advisory_xact_lock'+(shared?'_shared':'')+'($1::int,$2::int)',[HOLIDAY_LOCK_NAMESPACE,validYear(year)]);
 }
-async function loadHolidayCalendar(db,year){
+async function loadHolidayCalendarState(db,year){
   const result=await db.query('SELECT value FROM settings WHERE key=$1 LIMIT 1',[holidayKey(year)]);
   if(!result.rows.length){
     const holidays=getHolidayCalendar(year);
-    return {holidays,confirmed:holidays.length>0};
+    return {holidays,confirmed:holidays.length>0,revisions:{}};
   }
   try{
     const parsed=JSON.parse(result.rows[0].value);
     if(typeof parsed?.confirmed!=='boolean')throw new Error('Confirmation missing');
     const holidays=normalizeHolidays(year,parsed.holidays);
     if(parsed.confirmed&&!holidays.length)throw new Error('Empty confirmed calendar');
-    return {holidays,confirmed:parsed.confirmed};
+    // Keep a date's revision even after it is removed. Older, unmodified
+    // calendars have no revision and retain their existing coverage facts.
+    const revisions=parsed.revisions===undefined?{}:parsed.revisions;
+    if(!revisions||typeof revisions!=='object'||Array.isArray(revisions)||
+      Object.entries(revisions).some(([date,revision])=>!validHolidayDate(date)||holidayYear(date)!==year||
+        !Number.isSafeInteger(revision)||revision<1))throw new Error('Invalid holiday revisions');
+    return {holidays,confirmed:parsed.confirmed,revisions};
   }catch(_){throw calendarError('Stored County holiday calendar is invalid; contact an administrator',500);}
 }
-async function loadHolidayDates(db,dates,{lock=false}={}){
+async function loadHolidayCalendar(db,year){
+  const {holidays,confirmed}=await loadHolidayCalendarState(db,year);
+  return {holidays,confirmed};
+}
+async function loadHolidayFacts(db,dates,{lock=false}={}){
   const years=[...new Set(dates.map(holidayYear))].sort((a,b)=>a-b);
-  const holidays=[];
+  const holidays=[],revisions={};
   for(const year of years){
     if(lock)await lockHolidayYear(db,year,true);
-    holidays.push(...(await loadHolidayCalendar(db,year)).holidays);
+    const state=await loadHolidayCalendarState(db,year);
+    holidays.push(...state.holidays);
+    Object.assign(revisions,state.revisions);
   }
-  return holidays;
+  return {holidays,revisions};
+}
+async function loadHolidayDates(db,dates,options){
+  return (await loadHolidayFacts(db,dates,options)).holidays;
 }
 async function countyToday(db){
   return (await db.query("SELECT to_char(clock_timestamp() AT TIME ZONE 'America/New_York','YYYY-MM-DD') AS today")).rows[0].today;
 }
 async function updateHolidayCalendar(db,year,change){
   await lockHolidayYear(db,year);
-  const before=await loadHolidayCalendar(db,year);
+  const before=await loadHolidayCalendarState(db,year);
   let after;
   if(change.kind==='confirm'){
     if(!before.holidays.length || JSON.stringify(before.holidays)!==JSON.stringify(normalizeHolidays(year,change.holidays)))
@@ -122,7 +137,9 @@ async function updateHolidayCalendar(db,year,change){
       AND (employee_signed_at IS NOT NULL OR supervisor_approved_at IS NOT NULL OR payroll_finalized_at IS NOT NULL)) AS used`,[date]);
     if(used.rows[0].used)throw calendarError('Holiday date has pending/approved holiday leave or a signed timecard; resolve those records first',409);
     const holidays=change.kind==='add'?[...before.holidays,{date,name:change.name}]:before.holidays.filter(h=>h.date!==date);
-    after={holidays:normalizeHolidays(year,holidays),confirmed:false};
+    const revision=(before.revisions[date]||0)+1;
+    if(!Number.isSafeInteger(revision))throw calendarError('Holiday revision limit reached',500);
+    after={holidays:normalizeHolidays(year,holidays),confirmed:false,revisions:{...before.revisions,[date]:revision}};
   }
   await db.query('INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',[holidayKey(year),JSON.stringify(after)]);
   return {before,after};
@@ -143,5 +160,5 @@ module.exports = {
   getHolidayCalendar,
   findFixedHoliday,
   isWorkday,
-  validYear, validHolidayDate, lockHolidayYear, loadHolidayCalendar, loadHolidayDates, countyToday, updateHolidayCalendar,
+  validYear, validHolidayDate, lockHolidayYear, loadHolidayCalendar, loadHolidayDates, loadHolidayFacts, countyToday, updateHolidayCalendar,
 };

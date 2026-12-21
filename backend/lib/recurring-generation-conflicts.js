@@ -1,5 +1,5 @@
 'use strict';
-const {findFixedHoliday,loadHolidayDates,getHolidayCalendar,holidayYear}=require('./holiday-calendar');
+const {findFixedHoliday,loadHolidayFacts,getHolidayCalendar,holidayYear}=require('./holiday-calendar');
 const {summarizeTimecard}=require('./timecard-summary');
 const {unresolvedPunchSQL,punchTouchesDatesSQL}=require('./punch-timestamps');
 
@@ -77,7 +77,7 @@ function coverageNeedsReview(row){
 }
 async function loadCoverageRows(db,ids,period,{includeFuture=true,dates=null}={}){
   if(!ids.length)return [];
-  const holidays=await loadHolidayDates(db,[period.pay_period_start,period.pay_period_end],{lock:true});
+  const {holidays,revisions}=await loadHolidayFacts(db,[period.pay_period_start,period.pay_period_end],{lock:true});
   const shipped=[...new Set([holidayYear(period.pay_period_start),holidayYear(period.pay_period_end)])].flatMap(getHolidayCalendar);
   const result=await db.query(`WITH candidate AS (
     SELECT e.id employee_id,d.day
@@ -127,12 +127,13 @@ async function loadCoverageRows(db,ids,period,{includeFuture=true,dates=null}={}
   LEFT JOIN LATERAL (SELECT enabled,minutes FROM forced_lunch_setting_history s WHERE s.employee_id=c.employee_id
     AND s.effective_date<=c.day ORDER BY effective_date DESC LIMIT 1) ls ON TRUE
   ), signed_facts AS (
-    SELECT f.*,(to_jsonb(f)-'day'-'entries'-'fixed_holiday') || CASE WHEN f.fixed_holiday IS DISTINCT FROM (f.day=ANY($7::date[])) THEN jsonb_build_object('fixed_holiday',f.fixed_holiday) ELSE '{}'::jsonb END AS facts FROM facts f
+    SELECT f.*,(to_jsonb(f)-'day'-'entries'-'fixed_holiday') || CASE WHEN f.fixed_holiday IS DISTINCT FROM (f.day=ANY($7::date[])) THEN jsonb_build_object('fixed_holiday',f.fixed_holiday) ELSE '{}'::jsonb END
+      || CASE WHEN $8::jsonb ? f.work_date THEN jsonb_build_object('holiday_revision',$8::jsonb->f.work_date) ELSE '{}'::jsonb END AS facts FROM facts f
   )
   SELECT f.*,md5(f.facts::text) AS facts_token,
     EXISTS(SELECT 1 FROM recurring_coverage_acknowledgments a
       WHERE a.employee_id=f.employee_id AND a.work_date=f.day AND a.facts=f.facts) acknowledged
-  FROM signed_facts f ORDER BY f.employee_id,f.day`,[ids,period.pay_period_start,period.pay_period_end,includeFuture,dates,holidays.map(h=>h.date),shipped.map(h=>h.date)]);
+  FROM signed_facts f ORDER BY f.employee_id,f.day`,[ids,period.pay_period_start,period.pay_period_end,includeFuture,dates,holidays.map(h=>h.date),shipped.map(h=>h.date),JSON.stringify(revisions)]);
   return result.rows;
 }
 async function coverageByEmployee(db,ids,period,options){

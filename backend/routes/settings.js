@@ -43,7 +43,7 @@ function createSettingsRouter({requireUser,requireAnyPermission,pool,audit,locke
       await writeAudit(client,actor.id,'county_holiday_'+kind,'settings',year,{before,after});
       const today=await countyToday(client);
       await client.query('COMMIT');
-      res.json({year,today,...after});
+      res.json({year,today,holidays:after.holidays,confirmed:after.confirmed});
     }catch(err){
       if(client)await client.query('ROLLBACK').catch(()=>{});
       res.status(err.statusCode||500).json({error:err.statusCode?err.message:'Unable to update holidays'});

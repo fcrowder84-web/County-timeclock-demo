@@ -127,6 +127,12 @@ function createSupervisorRouter({
                  AND period_te.clock_in >= $1::date
                  AND period_te.clock_in < ($2::date + INTERVAL '1 day')
              )
+             OR EXISTS (
+               SELECT 1 FROM leave_entries period_leave
+               WHERE period_leave.employee_id=e.id
+                 AND period_leave.leave_date BETWEEN $1::date AND $2::date
+                 AND period_leave.status='pending'
+             )
            )
            GROUP BY e.id,e.first_name,e.last_name,d.name,e.role,
                     ppa.status,ppa.employee_signed_at,ppa.supervisor_approved_at
