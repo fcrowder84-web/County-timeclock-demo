@@ -17,4 +17,20 @@ const scoped={role:'department_head',department_id:9,permissions:['manage_superv
 assert(canManageTeamStructureScope(scoped,9));
 assert(!canManageTeamStructureScope(scoped,10));
 assert(!canManageTeamStructureScope({...scoped,role:'employee'},9));
+const supervisor=read('supervisor.html');
+assert(supervisor.indexOf('id="leaveRequestsBox"')<supervisor.indexOf('id="requestsBox"'));
+assert(!supervisor.includes('<th>Pending Leave</th>'));
+const vm=require('node:vm');
+const container={innerHTML:''};
+const context={document:{getElementById:()=>container},currentUser:{id:1},hasPermission:p=>p==='approve_leave',
+  esc:v=>String(v).replace(/</g,'&lt;')};
+vm.runInNewContext(supervisor.slice(supervisor.indexOf('        function renderLeaveRequests('),supervisor.indexOf('        async function loadRequests(')),context);
+context.renderLeaveRequests([{id:1,first_name:'Self',pending_leave_entries:[{id:11,leave_date:'2026-12-23',leave_type:'holiday',hours:8}]},
+  {id:2,first_name:'Other',pending_leave_entries:[{id:22,leave_date:'2026-12-22',leave_type:'sick',hours:4,note:'<test'}]}]);
+assert(container.innerHTML.includes('Pending Time Off Requests (2)'));
+assert(container.innerHTML.includes('reviewLeave(22,'));
+assert(!container.innerHTML.includes('reviewLeave(11,'));
+assert(container.innerHTML.includes('&lt;test'));
+context.renderLeaveRequests([]);assert(container.innerHTML.includes('No pending time off requests'));
+assert(settings.includes('id="holidayCard" class="card" hidden'));
 console.log('settings navigation tests: PASS');

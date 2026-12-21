@@ -26,7 +26,7 @@ function selectedRevision(revisions,day) {
   return revisions.filter(r=>r.effective_date<=day)
     .reduce((a,b)=>!a||b.effective_date>a.effective_date||(b.effective_date===a.effective_date&&BigInt(b.id)>BigInt(a.id))?b:a,null);
 }
-function planDay({day,revisions,employee,approvals=[],entries=[],leaves=[],pendingCorrection=false,pendingLunch=false,lunchSettings=[],waivers=[],asOf=new Date()}) {
+function planDay({day,revisions,employee,approvals=[],entries=[],leaves=[],pendingCorrection=false,pendingLunch=false,lunchSettings=[],waivers=[],asOf=new Date(),holidayCalendar=null}) {
   const r=selectedRevision(revisions,day);
   const out=(state,reason,more={})=>({work_date:day,revision_id:r?.id??null,state,reason,...more});
   if(!r||r.state!=='active'||(r.end_date&&day>r.end_date))return out('skipped','no_active_schedule');
@@ -39,13 +39,13 @@ function planDay({day,revisions,employee,approvals=[],entries=[],leaves=[],pendi
   if(entries.length)return out('blocked','existing_or_voided_entry');
   if(pendingCorrection||pendingLunch)return out('blocked','pending_request');
   if(leaves.some(l=>l.status==='pending'))return out('blocked','pending_leave');
-  const calendar=getHolidayCalendar(Number(day.slice(0,4)));
+  const calendar=holidayCalendar ? (holidayCalendar.confirmed ? holidayCalendar.holidays : []) : getHolidayCalendar(Number(day.slice(0,4)));
   if(!calendar.length)return out('review','county_holiday_calendar_missing');
   const start=minutes(r.clock_in),end=minutes(r.clock_out),lunch=Number(r.lunch_minutes),net=end-start-lunch;
   if(!Number.isInteger(net)||net<=0||lunch<0)return out('review','invalid_schedule');
   const approved=leaves.filter(l=>l.status==='approved');
   const leaveMinutes=approved.reduce((n,l)=>n+Number(l.quarter_hours)*15,0);
-  if(findFixedHoliday(day)){
+  if(findFixedHoliday(day,calendar)){
     const holidayMinutes=approved.filter(l=>['holiday','holiday_leave','regular_holiday','regular_holiday_leave'].includes(l.leave_type)).reduce((n,l)=>n+Number(l.quarter_hours)*15,0);
     return holidayMinutes>=net?out('skipped','county_holiday'):out('review','holiday_credit_needs_review');
   }

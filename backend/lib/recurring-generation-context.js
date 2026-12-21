@@ -1,4 +1,5 @@
 'use strict';
+const {loadHolidayCalendar,lockHolidayYear}=require('./holiday-calendar');
 const {planDay} = require('./recurring-generation-plan');
 const {findGeneration} = require('./recurring-generation-store');
 const {unresolvedPunchSQL,punchTouchesDatesSQL}=require('./punch-timestamps');
@@ -23,6 +24,7 @@ async function loadDayPlan(client,employee,day,asOf){
     EXISTS(SELECT 1 FROM forced_lunch_waiver_requests WHERE employee_id=$1 AND work_date=$2::date AND status='pending') AS lunch`,args)).rows[0];
   const lunchSettings=(await client.query(`SELECT to_char(effective_date,'YYYY-MM-DD') AS effective_date_iso,enabled,minutes FROM forced_lunch_setting_history WHERE employee_id=$1 AND effective_date<=$2::date ORDER BY effective_date`,args)).rows;
   const waivers=(await client.query(`SELECT to_char(work_date,'YYYY-MM-DD') AS work_date_iso,active FROM forced_lunch_waivers WHERE employee_id=$1 AND work_date=$2::date AND active=TRUE`,args)).rows;
-  return planDay({day,revisions,employee,approvals,entries,leaves,pendingCorrection:requests.correction,pendingLunch:requests.lunch,lunchSettings,waivers,asOf});
+  await lockHolidayYear(client,Number(day.slice(0,4)),true);
+  return planDay({day,revisions,employee,approvals,entries,leaves,pendingCorrection:requests.correction,pendingLunch:requests.lunch,lunchSettings,waivers,asOf,holidayCalendar:await loadHolidayCalendar(client,Number(day.slice(0,4)))});
 }
 module.exports={projection,loadDayPlan};

@@ -9,7 +9,7 @@ const {lockEmployeeMutation,lockEmployeeForRecord}=require('../lib/employee-muta
 const {assertRecurringReadyForSignoff}=require('../lib/recurring-generation-conflicts');
 const {
   FLOATING_HOLIDAY_POLICY,
-  getHolidayCalendar,
+  loadHolidayCalendar, loadHolidayDates, validYear,
   findFixedHoliday,
   holidayYear,
   isWorkday,
@@ -120,8 +120,8 @@ function assessDailyPaidHours({
   };
 }
 
-function validateFixedHolidayDates(dates) {
-  const invalid = dates.filter((date) => !findFixedHoliday(date));
+function validateFixedHolidayDates(dates, calendar) {
+  const invalid = dates.filter((date) => !findFixedHoliday(date,calendar));
   if (invalid.length) {
     const error = new Error(`Holiday leave is limited to the County holiday calendar. Invalid date(s): ${invalid.join(', ')}`);
     error.statusCode = 400;
@@ -201,13 +201,12 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
 
   router.get('/leave/types', requireUser, (_req, res) => res.json({ leave_types: LEAVE_TYPES }));
 
-  router.get('/leave/holiday-calendar', requireUser, (req, res) => {
-    const requestedYear = Number(req.query.year || new Date().getFullYear());
-    res.json({
-      year: requestedYear,
-      fixed_holidays: getHolidayCalendar(requestedYear),
-      floating_holiday: FLOATING_HOLIDAY_POLICY,
-    });
+  router.get('/leave/holiday-calendar', requireUser, async (req, res) => {
+    try {
+      const requestedYear = validYear(Number(req.query.year || new Date().getFullYear()));
+      res.json({year:requestedYear,fixed_holidays:(await loadHolidayCalendar(pool,requestedYear)).holidays,
+        floating_holiday:FLOATING_HOLIDAY_POLICY});
+    } catch(err) { res.status(err.statusCode||500).json({error:err.message||'Holiday calendar lookup failed'}); }
   });
 
   router.get('/leave', requireUser, async (req, res) => {
@@ -270,8 +269,18 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       const overrideReason = String(req.body.override_reason || '').trim();
       const supervisorReviewedHours = type === 'holiday' || type === 'floating_holiday';
 
+      let calendar;
+
+      if (type === 'floating_holiday') {
+        validateFloatingHolidayRequest(dates);
+      }
+
+      await client.query('BEGIN');
+      await lockEmployeeMutation(client,employeeId);
+      if(onBehalf)await requireScopedCapability(req.user,employeeId,'add_employee_leave',undefined,client,{lockActor:true});
       if (type === 'holiday') {
-        validateFixedHolidayDates(dates);
+        calendar=await loadHolidayDates(client,dates,{lock:true});
+        validateFixedHolidayDates(dates,calendar);
         const duplicateHoliday = await client.query(
           `SELECT leave_date
              FROM leave_entries
@@ -287,16 +296,9 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
           error.statusCode = 409;
           throw error;
         }
-        if (!note && dates.length === 1) note = findFixedHoliday(dates[0])?.name || null;
+        if (!note && dates.length === 1) note = findFixedHoliday(dates[0],calendar)?.name || null;
       }
 
-      if (type === 'floating_holiday') {
-        validateFloatingHolidayRequest(dates);
-      }
-
-      await client.query('BEGIN');
-      await lockEmployeeMutation(client,employeeId);
-      if(onBehalf)await requireScopedCapability(req.user,employeeId,'add_employee_leave',undefined,client,{lockActor:true});
       const invalidatedApprovalIds=await invalidateApprovalsForDates(
         client,req.user,employeeId,dates,
       );
@@ -352,7 +354,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       const inserted = [];
       for (const date of dates) {
         const entryNote = type === 'holiday' && !String(req.body.note || '').trim()
-          ? (findFixedHoliday(date)?.name || note)
+          ? (findFixedHoliday(date,calendar)?.name || note)
           : note;
         const result = await client.query(
           `INSERT INTO leave_entries(
@@ -462,7 +464,8 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
       const supervisorReviewedHours=type==='holiday'||type==='floating_holiday';
 
       if(type==='holiday'){
-        validateFixedHolidayDates([date]);
+        const calendar=await loadHolidayDates(client,[date],{lock:true});
+        validateFixedHolidayDates([date],calendar);
         const duplicate=await client.query(
           `SELECT id FROM leave_entries
             WHERE employee_id=$1 AND leave_type='holiday' AND leave_date=$2::date
@@ -473,7 +476,7 @@ function createLeaveRouter({ requireUser, pool, audit, canAccessEmployee, getReq
           await client.query('ROLLBACK');
           return res.status(409).json({error:'A Holiday entry already exists for this employee on this date'});
         }
-        if(!note) note=findFixedHoliday(date)?.name||null;
+        if(!note) note=findFixedHoliday(date,calendar)?.name||null;
       }
       if(type==='floating_holiday'){
         validateFloatingHolidayRequest([date]);

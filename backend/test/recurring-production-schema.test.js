@@ -17,6 +17,8 @@ const {createLeaveRouter}=require('../routes/leave');
 const {createPayrollRouter,finalizationState}=require('../routes/payroll');
 const {createEmployeeRouter}=require('../routes/employee');
 const {createSupervisorRouter}=require('../routes/supervisor');
+const {createSettingsRouter}=require('../routes/settings');
+const {loadHolidayCalendar,lockHolidayYear}=require('../lib/holiday-calendar');
 const {createTeamStructureRouter}=require('../routes/team-structure');
 const {canManageTeamStructureScope}=require('../lib/team-scope');
 const {installTimecardOverrides}=require('../routes/timecard-overrides');
@@ -1247,6 +1249,57 @@ async function main(){
       assert.equal((await call('unassign')).statusCode,200);
       assert.equal((await assignmentRows()).filter(r=>r.active).length,0);
       assert.equal((await owner.query("SELECT COUNT(*)::int n FROM timeclock_audit_log WHERE target_id='28' AND action IN ('assign_supervisor','unassign_supervisor')")).rows[0].n,2);
+    }
+    // County calendar writes serialize across admins and with holiday leave creation.
+    {
+      const admin={id:1,permissions:['app_admin'],app_admin_scope:'all'};
+      const settings=createSettingsRouter({...shared,lockedActor:async(_db,user)=>user});
+      const call=async (verb,url,body={},params={},user=admin)=>{
+        const res=makeRes();
+        await route(settings,verb,url)({user,body,params,query:{}},res);
+        return res;
+      };
+      const add=(date,name='Synthetic holiday')=>call('post','/admin/settings/holidays',{date,name});
+      const remove=date=>call('delete','/admin/settings/holidays/:date',{}, {date});
+      const confirm=holidays=>call('post','/admin/settings/holidays/confirm',{year:2099,holidays});
+      assert.equal((await loadHolidayCalendar(app,2026)).holidays.length,12);
+      assert.equal((await loadHolidayCalendar(app,2099)).confirmed,false);
+      assert.equal((await add('2020-01-01')).statusCode,409);
+      assert.equal((await add('2099-02-30')).statusCode,400);
+      const restricted=await call('post','/admin/settings/holidays',{date:'2099-02-01',name:'No'}, {},{...admin,app_admin_scope:'own'});
+      assert.equal(restricted.statusCode,403);
+      const both=await Promise.all([add('2099-01-01'),add('2099-01-02')]);
+      for(const result of both)assert.equal(result.statusCode,200,JSON.stringify(result.body));
+      const calendar=await loadHolidayCalendar(app,2099);
+      assert.equal(calendar.holidays.length,2);
+      assert.equal(calendar.confirmed,false);
+      assert.equal((await add('2099-01-01')).statusCode,409);
+      assert.equal((await confirm(calendar.holidays.slice(0,1))).statusCode,409);
+      assert.equal((await confirm(calendar.holidays)).statusCode,200);
+      assert.equal((await loadHolidayCalendar(app,2099)).confirmed,true);
+      await owner.query('REVOKE INSERT ON timeclock_audit_log FROM timeclock_app');
+      try{
+        assert.equal((await add('2099-01-03')).statusCode,500);
+        assert.deepEqual(await loadHolidayCalendar(app,2099),{...calendar,confirmed:true});
+      }finally{await owner.query('GRANT INSERT ON timeclock_audit_log TO timeclock_app');}
+      const holder=await app.connect();
+      try{
+        await holder.query('BEGIN');
+        await lockHolidayYear(holder,2099,true);
+        let finished=false;
+        const deleting=remove('2099-01-01').then(r=>{finished=true;return r;});
+        await new Promise(resolve=>setTimeout(resolve,100));
+        assert.equal(finished,false,'Calendar change must wait for a holiday leave transaction');
+        await holder.query("INSERT INTO leave_entries(employee_id,leave_date,leave_type,quarter_hours,status,created_by_employee_id) VALUES(3,'2099-01-01','holiday',32,'pending',3)");
+        await holder.query('COMMIT');
+        assert.equal((await deleting).statusCode,409);
+      }finally{await holder.query('ROLLBACK');holder.release();}
+      assert.equal((await remove('2099-01-02')).statusCode,200);
+      assert.deepEqual(await loadHolidayCalendar(app,2099),{confirmed:false,holidays:[calendar.holidays[0]]});
+      const leaveRouter=createLeaveRouter(shared);
+      const lookup=makeRes();
+      await route(leaveRouter,'get','/leave/holiday-calendar')({user:{id:3},query:{year:'2099'}},lookup);
+      assert.deepEqual(lookup.body.fixed_holidays,[calendar.holidays[0]]);
     }
     console.log('Recurring generation repository-schema integration tests: PASS');
   }finally{if(liveApp)await liveApp.end();if(app)await app.end();await owner.end();}

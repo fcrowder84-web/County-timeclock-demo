@@ -1,9 +1,11 @@
 'use strict';
 
 const express=require('express');
+const {writeAudit}=require('../lib/audit-log');
+const {validYear,countyToday,loadHolidayCalendar,updateHolidayCalendar}=require('../lib/holiday-calendar');
 const {normalizeIp,defaultTrustedNetworks}=require('../lib/punch-metadata');
 
-function createSettingsRouter({requireUser,requireAnyPermission,pool,audit}){
+function createSettingsRouter({requireUser,requireAnyPermission,pool,audit,lockedActor}){
   const router=express.Router();
   const admin=requireAnyPermission('app_admin');
 
@@ -16,6 +18,41 @@ function createSettingsRouter({requireUser,requireAnyPermission,pool,audit}){
     await pool.query(`INSERT INTO settings(key,value) VALUES($1,$2)
       ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`,[key,JSON.stringify(value)]);
   }
+  function globalAdmin(req,res,next){
+    if(req.user.app_admin_scope!=='all')return res.status(403).json({error:'Countywide App Admin permission required'});
+    next();
+  }
+  router.get('/admin/settings/holidays',requireUser,admin,globalAdmin,async(req,res)=>{
+    try{
+      const today=await countyToday(pool);
+      const year=validYear(Number(req.query.year||today.slice(0,4)));
+      res.json({year,today,...await loadHolidayCalendar(pool,year)});
+    }catch(err){res.status(err.statusCode||500).json({error:err.statusCode?err.message:'Unable to load holidays'});}
+  });
+  async function changeHoliday(req,res,kind){
+    let client;
+    try{
+      const date=kind==='remove'?req.params.date:req.body?.date;
+      const year=validYear(kind==='confirm'?Number(req.body?.year):Number(String(date||'').slice(0,4)));
+      client=await pool.connect();
+      await client.query('BEGIN');
+      const actor=await lockedActor(client,req.user);
+      if(actor.app_admin_scope!=='all'||!actor.permissions.includes('app_admin'))
+        throw Object.assign(new Error('Countywide App Admin permission required'),{statusCode:403});
+      const {before,after}=await updateHolidayCalendar(client,year,{kind,date,name:req.body?.name,holidays:req.body?.holidays});
+      await writeAudit(client,actor.id,'county_holiday_'+kind,'settings',year,{before,after});
+      const today=await countyToday(client);
+      await client.query('COMMIT');
+      res.json({year,today,...after});
+    }catch(err){
+      if(client)await client.query('ROLLBACK').catch(()=>{});
+      res.status(err.statusCode||500).json({error:err.statusCode?err.message:'Unable to update holidays'});
+    }finally{client?.release();}
+  }
+  router.post('/admin/settings/holidays',requireUser,admin,globalAdmin,(req,res)=>changeHoliday(req,res,'add'));
+  router.delete('/admin/settings/holidays/:date',requireUser,admin,globalAdmin,(req,res)=>changeHoliday(req,res,'remove'));
+  router.post('/admin/settings/holidays/confirm',requireUser,admin,globalAdmin,(req,res)=>changeHoliday(req,res,'confirm'));
+
   router.get('/admin/settings/location',requireUser,admin,async(req,res)=>{
     try{
       const networks=await getJson('trusted_networks',defaultTrustedNetworks());

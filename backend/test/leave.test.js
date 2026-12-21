@@ -57,7 +57,8 @@ async function submitHoliday({employeeId=7,type='holiday',start='2026-11-26',end
   const client={
     async query(sql,args=[]){
       const q=String(sql).replace(/\s+/g,' ').trim();queries.push(q);
-      if(['BEGIN','COMMIT','ROLLBACK'].includes(q))return {rows:[]};
+      if(['BEGIN','COMMIT','ROLLBACK'].includes(q)||q.startsWith('SELECT pg_advisory_xact_lock_shared'))return {rows:[]};
+      if(q==='SELECT value FROM settings WHERE key=$1 LIMIT 1')return {rows:[]};
       if(q.startsWith('SELECT id FROM employees WHERE id='))return {rows:[{id:employeeId}]};
       if(q.includes('FROM leave_entries')&&q.includes("leave_type='holiday'")){
         const found=existing.find(row=>row.employee_id===args[0]&&args[1].includes(row.date)
@@ -89,7 +90,8 @@ async function submitHoliday({employeeId=7,type='holiday',start='2026-11-26',end
   for(const status of ['approved','pending']){
     const {res,queries}=await submitHoliday({existing:[{employee_id:7,date:'2026-11-26',status,type:'holiday'}]});
     assert.strictEqual(res.statusCode,409);
-    assert(!queries.includes('BEGIN'));
+    assert(queries.includes('BEGIN')&&queries.includes('ROLLBACK'));
+    assert(queries.some(q=>q.startsWith('SELECT pg_advisory_xact_lock_shared')));
     assert(!queries.some(q=>q.startsWith('UPDATE pay_period_approvals')||q.startsWith('INSERT INTO leave_entries')));
   }
   const multi=await submitHoliday({start:'2026-11-26',end:'2026-11-27',existing:[{employee_id:7,date:'2026-11-27',status:'approved',type:'holiday'}]});
@@ -108,7 +110,8 @@ async function submitHoliday({employeeId=7,type='holiday',start='2026-11-26',end
   const editQueries=[];
   const editClient={async query(sql){
     const q=String(sql).replace(/\s+/g,' ').trim();editQueries.push(q);
-    if(['BEGIN','ROLLBACK'].includes(q))return {rows:[]};
+    if(['BEGIN','ROLLBACK'].includes(q)||q.startsWith('SELECT pg_advisory_xact_lock_shared'))return {rows:[]};
+    if(q==='SELECT value FROM settings WHERE key=$1 LIMIT 1')return {rows:[]};
     if(q.startsWith('SELECT id FROM employees WHERE id=(SELECT employee_id FROM leave_entries'))return {rows:[{id:7}]};
     if(q==='SELECT * FROM leave_entries WHERE id=$1 FOR UPDATE')return {rows:[{id:1,employee_id:7,status:'approved'}]};
     if(q.includes("leave_type='holiday'")&&q.includes('id<>$3'))return {rows:[{id:2}]};

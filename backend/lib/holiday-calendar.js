@@ -42,10 +42,90 @@ function getHolidayCalendar(year) {
   return (FIXED_HOLIDAYS[numericYear] || []).map((holiday) => ({ ...holiday }));
 }
 
-function findFixedHoliday(value) {
+function findFixedHoliday(value, calendar) {
   const date = normalizeDate(value);
   if (!date) return null;
-  return getHolidayCalendar(holidayYear(date)).find((holiday) => holiday.date === date) || null;
+  return (calendar ?? getHolidayCalendar(holidayYear(date))).find((holiday) => holiday.date === date) || null;
+}
+
+const HOLIDAY_LOCK_NAMESPACE = 724019;
+function calendarError(message, statusCode=400) {
+  return Object.assign(new Error(message), {statusCode});
+}
+function validYear(year) {
+  if (!Number.isInteger(year) || year < 1900 || year > 9999) throw calendarError('Select a valid calendar year');
+  return year;
+}
+function validHolidayDate(date) {
+  return typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)
+    && Number.isFinite(Date.parse(date+'T00:00:00Z'))
+    && new Date(date+'T00:00:00Z').toISOString().slice(0,10)===date;
+}
+function normalizeHolidays(year, holidays) {
+  if (!Array.isArray(holidays) || holidays.length > 366) throw calendarError('Invalid holiday calendar');
+  const seen=new Set();
+  return holidays.map(h=>{
+    if (!h || !validHolidayDate(h.date) || holidayYear(h.date)!==year || seen.has(h.date)
+      || typeof h.name!=='string' || !h.name.trim() || h.name.trim().length>100) throw calendarError('Invalid or duplicate holiday date/name');
+    seen.add(h.date);
+    return {date:h.date,name:h.name.trim()};
+  }).sort((a,b)=>a.date.localeCompare(b.date));
+}
+function holidayKey(year){return 'county_paid_holidays_'+validYear(year);}
+async function lockHolidayYear(db,year,shared=false){
+  await db.query('SELECT pg_advisory_xact_lock'+(shared?'_shared':'')+'($1::int,$2::int)',[HOLIDAY_LOCK_NAMESPACE,validYear(year)]);
+}
+async function loadHolidayCalendar(db,year){
+  const result=await db.query('SELECT value FROM settings WHERE key=$1 LIMIT 1',[holidayKey(year)]);
+  if(!result.rows.length){
+    const holidays=getHolidayCalendar(year);
+    return {holidays,confirmed:holidays.length>0};
+  }
+  try{
+    const parsed=JSON.parse(result.rows[0].value);
+    if(typeof parsed?.confirmed!=='boolean')throw new Error('Confirmation missing');
+    const holidays=normalizeHolidays(year,parsed.holidays);
+    if(parsed.confirmed&&!holidays.length)throw new Error('Empty confirmed calendar');
+    return {holidays,confirmed:parsed.confirmed};
+  }catch(_){throw calendarError('Stored County holiday calendar is invalid; contact an administrator',500);}
+}
+async function loadHolidayDates(db,dates,{lock=false}={}){
+  const years=[...new Set(dates.map(holidayYear))].sort((a,b)=>a-b);
+  const holidays=[];
+  for(const year of years){
+    if(lock)await lockHolidayYear(db,year,true);
+    holidays.push(...(await loadHolidayCalendar(db,year)).holidays);
+  }
+  return holidays;
+}
+async function countyToday(db){
+  return (await db.query("SELECT to_char(clock_timestamp() AT TIME ZONE 'America/New_York','YYYY-MM-DD') AS today")).rows[0].today;
+}
+async function updateHolidayCalendar(db,year,change){
+  await lockHolidayYear(db,year);
+  const before=await loadHolidayCalendar(db,year);
+  let after;
+  if(change.kind==='confirm'){
+    if(!before.holidays.length || JSON.stringify(before.holidays)!==JSON.stringify(normalizeHolidays(year,change.holidays)))
+      throw calendarError('Calendar changed or is empty; refresh and review the complete list',409);
+    after={...before,confirmed:true};
+  }else{
+    const date=change.date;
+    if(!validHolidayDate(date)||holidayYear(date)!==year)throw calendarError('Invalid holiday date');
+    if(date<=await countyToday(db))throw calendarError('Only future holiday dates can be changed',409);
+    const exists=before.holidays.some(h=>h.date===date);
+    if(change.kind==='add'&&exists)throw calendarError('A holiday already exists on this date',409);
+    if(change.kind==='remove'&&!exists)throw calendarError('Holiday not found',404);
+    const used=await db.query(`SELECT EXISTS(SELECT 1 FROM leave_entries WHERE leave_date=$1::date
+      AND leave_type IN ('holiday','holiday_leave','regular_holiday','regular_holiday_leave') AND status IN ('pending','approved'))
+      OR EXISTS(SELECT 1 FROM pay_period_approvals WHERE $1::date BETWEEN pay_period_start AND pay_period_end
+      AND (employee_signed_at IS NOT NULL OR supervisor_approved_at IS NOT NULL OR payroll_finalized_at IS NOT NULL)) AS used`,[date]);
+    if(used.rows[0].used)throw calendarError('Holiday date has pending/approved holiday leave or a signed timecard; resolve those records first',409);
+    const holidays=change.kind==='add'?[...before.holidays,{date,name:change.name}]:before.holidays.filter(h=>h.date!==date);
+    after={holidays:normalizeHolidays(year,holidays),confirmed:false};
+  }
+  await db.query('INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',[holidayKey(year),JSON.stringify(after)]);
+  return {before,after};
 }
 
 function isWorkday(value) {
@@ -63,4 +143,5 @@ module.exports = {
   getHolidayCalendar,
   findFixedHoliday,
   isWorkday,
+  validYear, validHolidayDate, lockHolidayYear, loadHolidayCalendar, loadHolidayDates, countyToday, updateHolidayCalendar,
 };

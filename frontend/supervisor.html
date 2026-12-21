@@ -318,6 +318,8 @@
 
         <div id="summaryBox"></div>
 
+        <div id="leaveRequestsBox"></div>
+
         <div id="requestsBox"></div>
 
     </div>
@@ -622,7 +624,7 @@
                 "view_payroll_records"
             ]);
             if (canViewSummary) loadSummary();
-            else document.getElementById("summaryBox").innerHTML = "";
+            else { document.getElementById("summaryBox").innerHTML = ""; document.getElementById("leaveRequestsBox").innerHTML = ""; }
 
             if (hasPermission("approve_punch_correction")) loadRequests();
             else document.getElementById("requestsBox").innerHTML = "";
@@ -657,7 +659,12 @@
             };
         }
 
+        let summaryRequestId=0;
         async function loadSummary() {
+            const requestId=++summaryRequestId;
+            document.getElementById("leaveRequestsBox").textContent="Loading pending time off requests…";
+            document.getElementById("summaryBox").textContent="Loading pay period…";
+            try {
 
             const response =
                 await apiFetch(
@@ -667,6 +674,13 @@
             const data =
                 await response.json();
 
+            if(requestId!==summaryRequestId)return;
+            if (!response.ok || !Array.isArray(data.employees)) {
+                document.getElementById("leaveRequestsBox").textContent = "Unable to load time off requests.";
+                document.getElementById("summaryBox").textContent = "Unable to load pay period.";
+                return;
+            }
+            renderLeaveRequests(data.employees);
             let html = `
                 <div class="card">
 
@@ -697,7 +711,6 @@
                                 <th>Employee</th>
                                 <th>Department</th>
                                 <th>Status</th>
-                                <th>Pending Leave</th>
                                 <th>Payable Hours</th>
                                 <th>Actions</th>
                             </tr>
@@ -727,27 +740,6 @@
                             <span class="status-pill ${status.className}">
                                 ${status.text}
                             </span>
-                        </td>
-
-                        <td>
-                            ${Number(row.pending_leave_count || 0) > 0
-                                ? (row.pending_leave_entries || []).map(entry => {
-                                    const leaveType = String(entry.leave_type || "")
-                                        .replaceAll("_", " ")
-                                        .replace(/\b\w/g, letter => letter.toUpperCase());
-                                    const reviewingOwnLeave = Number(row.id) === Number(currentUser?.id);
-                                    const canReviewLeave = reviewingOwnLeave
-                                        ? hasPermission("approve_own_leave")
-                                        : hasPermission("approve_leave");
-                                    return `<div class="leave-row" style="margin-bottom:6px">
-                                        <span class="leave-badge">${esc(leaveType)} · ${Number(entry.hours || 0).toFixed(2)}h</span>
-                                        ${canReviewLeave
-                                            ? `<button class="btn-approve" style="margin-left:6px" onclick="reviewLeave(${entry.id}, 'approved')">Approve</button>
-                                               <button class="btn-return" onclick="reviewLeave(${entry.id}, 'denied')">Deny</button>`
-                                            : ""}
-                                    </div>`;
-                                }).join("")
-                                : "-"}
                         </td>
 
                         <td style="${Number(row.payable_hours || 0) > 80 ? 'background:#fee2e2;color:#991b1b;font-weight:700;border:2px solid #ef4444;' : ''}">
@@ -792,6 +784,29 @@
 
             document.getElementById("summaryBox")
                 .innerHTML = html;
+            } catch (err) {
+                if(requestId!==summaryRequestId)return;
+                document.getElementById("leaveRequestsBox").textContent="Unable to load time off requests. Refresh to retry.";
+                document.getElementById("summaryBox").textContent="Unable to load pay period.";
+            }
+        }
+
+        function renderLeaveRequests(employees) {
+            const pending = employees.flatMap(row => (row.pending_leave_entries || []).map(entry => ({row, entry})))
+                .sort((a,b) => String(a.entry.leave_date).localeCompare(String(b.entry.leave_date)) || Number(a.entry.id)-Number(b.entry.id));
+            const rows = pending.map(({row,entry}) => {
+                const leaveType=String(entry.leave_type||"").replaceAll("_"," ").replace(/\b\w/g,letter=>letter.toUpperCase());
+                const canReviewLeave=Number(row.id)===Number(currentUser?.id)
+                    ? hasPermission("approve_own_leave") : hasPermission("approve_leave");
+                return `<tr><td>${esc(row.first_name)} ${esc(row.last_name)}</td>
+                    <td>${esc(entry.leave_date)}</td><td>${esc(leaveType)}</td>
+                    <td>${Number(entry.hours||0).toFixed(2)}</td><td>${esc(entry.note||"-")}</td>
+                    <td>${canReviewLeave?`<button class="btn-approve" onclick="reviewLeave(${Number(entry.id)}, 'approved')">Approve</button>
+                    <button class="btn-return" onclick="reviewLeave(${Number(entry.id)}, 'denied')">Deny</button>`:"-"}</td></tr>`;
+            }).join("");
+            document.getElementById("leaveRequestsBox").innerHTML=`<div class="card">
+                <h2>Pending Time Off Requests (${pending.length})</h2>
+                ${pending.length?`<table><thead><tr><th>Employee</th><th>Date</th><th>Type</th><th>Hours</th><th>Note</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table>`:"<p>No pending time off requests for this pay period.</p>"}</div>`;
         }
 
         async function loadRequests() {
@@ -1737,10 +1752,10 @@
                 card.dataset.collapsibleReady = "true";
                 card.classList.add("collapsible");
 
-                const sectionName = heading.textContent.trim();
+                const sectionName = heading.textContent.trim().replace(/^Pending Time Off Requests \(\d+\)$/, "Pending Time Off Requests");
                 const expandedByDefault = new Set([
                     "Clock Actions", "Selected Pay Period",
-                    "Pending Change Requests", "Leave", "Change Requests"
+                    "Pending Change Requests", "Pending Time Off Requests", "Leave", "Change Requests"
                 ]);
                 const collapsedByDefault =
                     sectionName === "Pay Period"

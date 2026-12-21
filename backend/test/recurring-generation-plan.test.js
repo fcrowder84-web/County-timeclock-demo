@@ -20,6 +20,10 @@ assert.strictEqual(run({leaves:[{status:'pending',quarter_hours:4}]}).reason,'pe
 assert.strictEqual(run({day:'2026-12-24'}).reason,'holiday_credit_needs_review');
 assert.strictEqual(run({day:'2026-12-24',leaves:[{status:'approved',leave_type:'holiday',quarter_hours:32}]}).reason,'county_holiday');
 assert.strictEqual(run({day:'2027-01-01'}).reason,'county_holiday_calendar_missing');
+const configured={confirmed:false,holidays:[{date:'2027-01-01',name:'New Year'}]};
+assert.strictEqual(run({day:'2027-01-01',holidayCalendar:configured}).reason,'county_holiday_calendar_missing');
+assert.strictEqual(run({day:'2027-01-01',holidayCalendar:{...configured,confirmed:true}}).reason,'holiday_credit_needs_review');
+assert.strictEqual(run({day:'2027-01-01',holidayCalendar:{...configured,confirmed:true},leaves:[{status:'approved',leave_type:'holiday',quarter_hours:32}]}).reason,'county_holiday');
 assert.strictEqual(run({entries:[{deleted_at:'2026-12-16'}]}).reason,'existing_or_voided_entry');
 assert.strictEqual(run({approvals:[{status:'payroll_finalized'}]}).reason,'timecard_locked');
 assert.strictEqual(run({approvals:[{status:'employee_submitted',employee_signed_at:'x'}]}).reason,'timecard_locked');

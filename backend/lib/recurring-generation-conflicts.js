@@ -1,5 +1,5 @@
 'use strict';
-const {findFixedHoliday}=require('./holiday-calendar');
+const {findFixedHoliday,loadHolidayDates,getHolidayCalendar,holidayYear}=require('./holiday-calendar');
 const {summarizeTimecard}=require('./timecard-summary');
 const {unresolvedPunchSQL,punchTouchesDatesSQL}=require('./punch-timestamps');
 
@@ -70,13 +70,15 @@ function coverageNeedsReview(row){
   if(row.dst_uncertain)return true; // Cannot acknowledge an unknown instant.
   if(row.acknowledged)return false;
   if(row.dst_uncertain||row.employment_uncertain||row.disposition==='suppressed')return true;
-  if(findFixedHoliday(row.work_date)&&row.disposition!=='generated'){
+  if((row.fixed_holiday??Boolean(findFixedHoliday(row.work_date)))&&row.disposition!=='generated'){
     if(holiday<net)return true;
   }
   return work+leave<net||(work>0&&leave>0&&work+leave>net)||leave>net;
 }
 async function loadCoverageRows(db,ids,period,{includeFuture=true,dates=null}={}){
   if(!ids.length)return [];
+  const holidays=await loadHolidayDates(db,[period.pay_period_start,period.pay_period_end],{lock:true});
+  const shipped=[...new Set([holidayYear(period.pay_period_start),holidayYear(period.pay_period_end)])].flatMap(getHolidayCalendar);
   const result=await db.query(`WITH candidate AS (
     SELECT e.id employee_id,d.day
     FROM employees e CROSS JOIN LATERAL
@@ -92,7 +94,7 @@ async function loadCoverageRows(db,ids,period,{includeFuture=true,dates=null}={}
     WHERE g.employee_id=ANY($1::int[]) AND g.disposition='generated' AND g.work_date BETWEEN $2::date AND $3::date
       AND ($5::date[] IS NULL OR g.work_date=ANY($5::date[]))
   ), facts AS (
-  SELECT c.employee_id,c.day,to_char(c.day,'YYYY-MM-DD') AS work_date,g.disposition,
+  SELECT c.employee_id,c.day,to_char(c.day,'YYYY-MM-DD') AS work_date,g.disposition,(c.day=ANY($6::date[])) AS fixed_holiday,
     COALESCE(gr.id,r.id)::text AS revision_id,r.id::text AS current_revision_id,
     EXISTS(SELECT 1 FROM recurring_employment_gaps gap WHERE gap.employee_id=c.employee_id
       AND (gap.start_date IS NULL OR gap.start_date<=c.day) AND (gap.end_date IS NULL OR gap.end_date>=c.day)) employment_uncertain,
@@ -125,12 +127,12 @@ async function loadCoverageRows(db,ids,period,{includeFuture=true,dates=null}={}
   LEFT JOIN LATERAL (SELECT enabled,minutes FROM forced_lunch_setting_history s WHERE s.employee_id=c.employee_id
     AND s.effective_date<=c.day ORDER BY effective_date DESC LIMIT 1) ls ON TRUE
   ), signed_facts AS (
-    SELECT f.*,to_jsonb(f)-'day'-'entries' AS facts FROM facts f
+    SELECT f.*,(to_jsonb(f)-'day'-'entries'-'fixed_holiday') || CASE WHEN f.fixed_holiday IS DISTINCT FROM (f.day=ANY($7::date[])) THEN jsonb_build_object('fixed_holiday',f.fixed_holiday) ELSE '{}'::jsonb END AS facts FROM facts f
   )
   SELECT f.*,md5(f.facts::text) AS facts_token,
     EXISTS(SELECT 1 FROM recurring_coverage_acknowledgments a
       WHERE a.employee_id=f.employee_id AND a.work_date=f.day AND a.facts=f.facts) acknowledged
-  FROM signed_facts f ORDER BY f.employee_id,f.day`,[ids,period.pay_period_start,period.pay_period_end,includeFuture,dates]);
+  FROM signed_facts f ORDER BY f.employee_id,f.day`,[ids,period.pay_period_start,period.pay_period_end,includeFuture,dates,holidays.map(h=>h.date),shipped.map(h=>h.date)]);
   return result.rows;
 }
 async function coverageByEmployee(db,ids,period,options){
