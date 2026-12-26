@@ -29,19 +29,45 @@
             margin-bottom: 20px;
         }
 
-        .topbar {
-            background: white;
-            border-radius: 10px;
-            padding: 15px 20px;
-            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
-            margin-bottom: 20px;
-            overflow: auto;
+        #supervisorView > h1 {
+            margin-bottom: 12px;
         }
 
-        .btn-logout {
-            background: #2c3e50;
-            color: white;
-            float: right;
+        .supervisor-controls {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px 16px;
+            margin: 0 0 16px;
+        }
+
+        #payPeriodNavigator {
+            flex: 1 1 auto;
+            min-width: 0;
+        }
+
+        .pay-period-controls {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .pay-period-controls label {
+            font-weight: bold;
+        }
+
+        .pay-period-controls select {
+            width: min(100%, 350px);
+            max-width: 100%;
+            margin: 0;
+            padding: 8px;
+        }
+
+        .pay-period-controls button,
+        .supervisor-controls .collapse-toolbar button {
+            margin: 0;
         }
 
         table {
@@ -232,11 +258,11 @@
         .modal-buttons {
             text-align: right;
         }
-            .collapse-toolbar {
+        .collapse-toolbar {
             display: flex;
             gap: 8px;
             flex-wrap: wrap;
-            margin: 10px 0 18px;
+            margin: 0;
         }
 
         .collapse-toolbar button,
@@ -293,34 +319,20 @@
 
     <div id="supervisorView" class="hidden">
 
-        <div class="topbar">
-
-            <button class="btn-logout" onclick="logout()">
-                Sign Out
-            </button>
-
-            <button class="btn-home" style="float:right;margin-right:10px;" onclick="goHome()">
-                Home
-            </button>
-
-
-            <div id="userInfo"></div>
-
-        </div>
-
         <h1>Supervisor / Payroll Timecards</h1>
-        <div class="collapse-toolbar" aria-label="Section display controls">
-            <button type="button" onclick="setAllSections(false)">Expand All</button>
-            <button type="button" onclick="setAllSections(true)">Collapse All</button>
+        <div class="supervisor-controls">
+            <div id="payPeriodNavigator"></div>
+            <div class="collapse-toolbar" aria-label="Section display controls">
+                <button type="button" onclick="setAllSections(false)">Expand All</button>
+                <button type="button" onclick="setAllSections(true)">Collapse All</button>
+            </div>
         </div>
 
-        <div id="payPeriodNavigator"></div>
-
-        <div id="summaryBox"></div>
+        <div id="requestsBox"></div>
 
         <div id="leaveRequestsBox"></div>
 
-        <div id="requestsBox"></div>
+        <div id="summaryBox"></div>
 
     </div>
 
@@ -382,15 +394,13 @@
             const previous = payPeriodOptions[index + 1];
             const next = payPeriodOptions[index - 1];
             container.innerHTML = `
-                <div class="card">
-                    <h2>Pay Period</h2>
-                    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-                        <button ${previous ? "" : "disabled"} onclick="setSelectedPeriod('${previous?.pay_period_start || selectedPeriodStart}')">Previous</button>
-                        <select onchange="setSelectedPeriod(this.value)" style="max-width:300px;">
-                            ${payPeriodOptions.map(period => `<option value="${period.pay_period_start}" ${period.pay_period_start === selectedPeriodStart ? "selected" : ""}>${formatPeriodDate(period.pay_period_start)} through ${formatPeriodDate(period.pay_period_end)}${period.is_current ? " (Current)" : ""}</option>`).join("")}
-                        </select>
-                        <button ${next ? "" : "disabled"} onclick="setSelectedPeriod('${next?.pay_period_start || selectedPeriodStart}')">Next</button>
-                    </div>
+                <div class="pay-period-controls">
+                    <label for="supervisorPayPeriod">Pay Period</label>
+                    <button type="button" ${previous ? "" : "disabled"} onclick="setSelectedPeriod('${previous?.pay_period_start || selectedPeriodStart}')">Previous</button>
+                    <select id="supervisorPayPeriod" onchange="setSelectedPeriod(this.value)">
+                        ${payPeriodOptions.map(period => `<option value="${period.pay_period_start}" ${period.pay_period_start === selectedPeriodStart ? "selected" : ""}>${formatPeriodDate(period.pay_period_start)} through ${formatPeriodDate(period.pay_period_end)}${period.is_current ? " (Current)" : ""}</option>`).join("")}
+                    </select>
+                    <button type="button" ${next ? "" : "disabled"} onclick="setSelectedPeriod('${next?.pay_period_start || selectedPeriodStart}')">Next</button>
                 </div>`;
         }
 
@@ -592,28 +602,12 @@
 
                 showSupervisorView();
 
-                renderUserInfo();
-
                 loadDashboard();
 
             } catch (err) {
 
                 showLogin();
             }
-        }
-
-        function renderUserInfo() {
-
-            document.getElementById("userInfo").innerHTML = `
-                Logged in as:
-                <strong>
-                    ${esc(currentUser.first_name)}
-                    ${esc(currentUser.last_name)}
-                </strong>
-                <br>
-                Department:
-                ${esc(currentUser.department_name || currentUser.department || "-")}
-            `;
         }
 
         async function loadDashboard() {
@@ -1762,8 +1756,7 @@
                     "Pending Change Requests", "Pending Time Off Requests", "Leave", "Change Requests"
                 ]);
                 const collapsedByDefault =
-                    sectionName === "Pay Period"
-                    || sectionName === "My Change Requests"
+                    sectionName === "My Change Requests"
                     || sectionName === "Audit History"
                     || sectionName === "Team Structure"
                     || (heading.tagName === "H3" && !expandedByDefault.has(sectionName));
