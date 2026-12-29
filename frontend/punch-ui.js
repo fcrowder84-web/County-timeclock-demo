@@ -47,7 +47,81 @@
     return data;
   }
   function auditLabel(wall,instant){return wall?wall+(instant?' ('+explicitEastern(instant)+')':' (offset unverified)'):'-';}
-  const api={serialize,explicitEastern,prefill,promptEdit,approveSingle,auditLabel};
+  const pickerFields=new WeakMap();
+  function pickerTime(value){
+    const text=String(value||'').trim();
+    const match=/^([01]\d|2[0-3]):([0-5]\d)(?::\d{2}(?:\.\d{1,3})?)?(?:[+-]\d{2}:\d{2})?$/.exec(text);
+    return match?match[1]+':'+match[2]:'';
+  }
+  function formatAmPm(value){
+    const t=pickerTime(value);
+    if(!t)return '';
+    const [h,m]=t.split(':').map(Number);
+    return (h%12||12)+':'+String(m).padStart(2,'0')+' '+(h<12?'AM':'PM');
+  }
+  function parseAmPm(value){
+    const m=/^\s*(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\s*$/i.exec(String(value||''));
+    if(!m)return null;
+    return String(Number(m[1])%12+(m[3].toLowerCase()==='pm'?12:0)).padStart(2,'0')+':'+(m[2]||'00');
+  }
+  // A native picker handles everyday entry; the original text field remains
+  // the canonical submitted value, including seconds and explicit DST offset.
+  function attachTimePicker(field,label='Eastern punch time'){
+    if(!field)return;
+    let controls=pickerFields.get(field);
+    if(!controls){
+      const doc=field.ownerDocument;
+      const wrap=doc.createElement('span');
+      wrap.style.cssText='display:block;min-width:0';
+      const picker=doc.createElement('input');
+      picker.type='time';picker.step='60';picker.lang='en-US';picker.setAttribute('aria-label',label);
+      picker.style.cssText='width:100%;min-width:0';
+      const advanced=doc.createElement('details');
+      advanced.style.cssText='margin-top:4px;font-size:11px';
+      const summary=doc.createElement('summary');
+      summary.textContent='Precise time / DST offset';
+      summary.style.cssText='cursor:pointer;color:#59677a';
+      field.setAttribute('aria-label',label+' with optional seconds and UTC offset');
+      const manual=doc.createElement('input');
+      manual.type='text';manual.placeholder='e.g. 8:30 AM';manual.autocomplete='off';
+      manual.setAttribute('aria-label',label+' in AM/PM format');
+      manual.style.cssText='width:100%;min-width:0';
+      const manualToggle=doc.createElement('details');
+      manualToggle.style.cssText='margin-top:4px;font-size:11px';
+      const manualSummary=doc.createElement('summary');
+      manualSummary.textContent='Type AM/PM instead';
+      manualSummary.style.cssText='cursor:pointer;color:#59677a';
+      manualToggle.append(manualSummary,manual);
+      field.parentNode.insertBefore(wrap,field);
+      wrap.append(picker,manualToggle,advanced);
+      advanced.append(summary,field);
+      let typing=false;
+      const sync=()=>{picker.value=pickerTime(field.value);if(!typing){manual.value=formatAmPm(field.value);manual.setCustomValidity('');}};
+      field.addEventListener('input',sync);
+      manual.addEventListener('input',()=>{
+        const value=manual.value.trim(),converted=parseAmPm(value);
+        if(converted&&converted===pickerTime(field.value)){manual.setCustomValidity('');return;}
+        typing=true;
+        field.value=converted??(value?'INVALID AM/PM TIME':'');
+        manual.setCustomValidity(value&&!converted?'Enter a time such as 8:30 AM or 4:15 PM.':'');
+        field.dispatchEvent(new Event('input',{bubbles:true}));
+        typing=false;
+      });
+      picker.addEventListener('input',()=>{
+        // Never round a prefilled unchanged punch or invent an offset for a new time.
+        if(picker.value===pickerTime(field.value)&&!(picker.value===''&&field.value!==''))return;
+        field.value=picker.value;
+        field.dispatchEvent(new Event('input',{bubbles:true}));
+      });
+      controls={picker,manualToggle,advanced,sync,manual};pickerFields.set(field,controls);
+    }
+    controls.picker.setAttribute('aria-label',label);
+    controls.manual.setAttribute('aria-label',label+' in AM/PM format');
+    field.setAttribute('aria-label',label+' with optional seconds and UTC offset');
+    controls.sync();
+    controls.advanced.open=false;controls.manualToggle.open=false;
+  }
+  const api={serialize,explicitEastern,prefill,promptEdit,approveSingle,auditLabel,pickerTime,formatAmPm,parseAmPm,attachTimePicker};
   if(typeof module!=='undefined')module.exports=api;
   else root.PunchUI=api;
 })(typeof window!=='undefined'?window:globalThis);
