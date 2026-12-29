@@ -144,7 +144,7 @@
       fieldBox("entryOutDate")?.classList.add("hidden");
       fieldBox("entryOutTime")?.classList.add("hidden");
     }
-    return result;
+    syncEntryTimePickers();return result;
   };
 
   openAddEntry=function(day){
@@ -157,7 +157,7 @@
     document.getElementById("entryOutDate").value="";document.getElementById("entryOutTime").value="";
     fieldBox("entryOutDate")?.classList.add("hidden");fieldBox("entryOutTime")?.classList.add("hidden");
     document.getElementById("entryReason").value="";
-    modal("entryModal",true);
+    syncEntryTimePickers();modal("entryModal",true);
     const existing=(currentData?.entries||[]).filter(e=>dateOnly(e.entry_date_iso||e.clock_in)===day);
     if(employeeRequest&&existing.length){
       showEntryModalMessage("Existing punches are already on this date. This requested punch will be inserted chronologically. Void any incorrect punch first.",false);
